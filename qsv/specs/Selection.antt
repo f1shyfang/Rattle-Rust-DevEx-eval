@@ -1,0 +1,47 @@
+-- The selection's arithmetic: what a selection resolves to, and what a slice admits.
+--
+-- `half_open` is the slice's data range, which starts at zero and ends before its end. A slice
+-- names the records in that range, or with `--invert` the ones outside it, so `member` is the
+-- whole test the reader makes for every record.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌-◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, ◌||◌, ◌&&◌, not
+
+-- Whether `index` names an entry of a sequence that holds `count` of them.
+abbrev pub within : (index count : ℕ) → Bool
+within index count = ltb index count
+
+-- Whether a one-based position names an entry of a sequence that holds `count` of them.
+abbrev pub within_one_based : (position count : ℕ) → Bool
+within_one_based position count = ltb 0 position && leb position count
+
+-- Whether a range that starts at `start` and ends before `end` holds `index`.
+abbrev pub half_open : (start end index : ℕ) → Bool
+half_open start end index = leb start index && ltb index end
+
+-- Whether a slice names `index`: inside the half-open range, or outside it with `--invert`.
+abbrev pub member : (start end index : ℕ) (invert : Bool) → Bool
+member start end index invert =
+    cond invert (not (half_open start end index)) (half_open start end index)
+
+-- Whether a range's end is at or after its start.
+abbrev pub ordered : (start end : ℕ) → Bool
+ordered start end = leb start end
+
+-- The end of a slice that `len` records long and starts at `start`.
+abbrev pub stop_of : (start len : ℕ) → ℕ
+stop_of start len = start + len
+
+-- How many entries an inclusive span of `low` through `high` holds.
+abbrev pub span_count : (low high : ℕ) → ℕ
+span_count low high = high - low + 1
+
+-- Whether `start..end` is a span of a sequence that holds `count` elements.
+abbrev pub span_within : (start end count : ℕ) → Bool
+span_within start end count = leb start end && leb end count
+
+-- A count after `add` more: the number that a checked count must equal when it does not leave the
+-- number type.
+abbrev pub grew_by : (value add : ℕ) → ℕ
+grew_by value add = value + add

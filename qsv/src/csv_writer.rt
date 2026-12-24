@@ -1,0 +1,189 @@
+#![dialect(Rust)]
+
+//! The bounded CSV writer: one record at a time, comma-separated, LF-terminated.
+//!
+//! # The layout
+//!
+//! A record is its fields in order, separated by one comma each, and ended by exactly one LF, so a
+//! run's output is a sequence of such lines and its last line ends with an LF. That layout does not
+//! follow the input's: a record read from a file with tab delimiters or CRLF endings is written with
+//! commas and LFs, which is the oracle's own default.
+//!
+//! # When a field is quoted
+//!
+//! A field is written inside quotes exactly when one of these holds, and never otherwise:
+//!
+//! - one of its bytes is a comma, a quote, a CR or an LF, which [`crate::caps::needs_quote`] says;
+//! - it is the record's only field and holds nothing, since a bare empty line would read back as no
+//!   record at all;
+//! - it is the first field of the *first record this writer emits*, and its bytes begin with the
+//!   UTF-8 byte order mark, since an unquoted mark there would be stripped by the reader and the
+//!   field would come back shorter.
+//!
+//! The mark is protected only where the reader strips it: at the very start of the output, whatever
+//! the input held there. A mark at the start of a later record, or in a later field of the first
+//! record, is data both ways and is written as it stands -- which is what the oracle writes too.
+//! Since a projection decides which field comes first, the protection follows the first field the
+//! writer is handed, not the first field the input held: `select 2,1` on a file whose second field
+//! begins with the mark quotes it, and `slice --start 1` on a file whose skipped first record held
+//! the mark quotes nothing.
+//!
+//! Inside quotes every byte is written as it stands, except a quote, which is doubled. So a field
+//! that holds `a"b` is written `"a""b"`, a field that holds a CR or an LF keeps it and the record
+//! spans several lines, and a field of NUL bytes is written as those bytes.
+//!
+//! With those three rules the writer's output reads back as the same fields: quoting a field that
+//! holds a comma, a quote, a CR or an LF is what makes those bytes data again; quoting a lone empty
+//! field keeps a record from vanishing; and quoting a mark-leading first field keeps the mark in it.
+//! `specs.Csv` states the model (`quoted_body`, `escaped`, `needs_quote`) and the native tests and
+//! `tests/differential.py` pin the round trip over admitted records, including the ones that hold a
+//! newline and the ones that hold one empty field.
+//!
+//! # What is charged
+//!
+//! One rendered record may hold [`crate::caps::MAX_RENDER_RECORD`] bytes -- its fields, the quotes
+//! around them, the commas between them and the LF that ends it -- and the writer asks
+//! [`crate::caps::fits`] before every byte it appends, so a record can neither pass the cap nor wrap
+//! the count. A record past it is refused rather than written in part.
+//!
+//! # Limits of this writer
+//!
+//! Only the comma and the LF are ever written, so a `-d tab` run still writes commas: the delimiter
+//! shapes what is read, not what is written. `README.md` records that as an exclusion.
+
+use crate::caps;
+use std::vec::Vec;
+
+/// The byte that separates written fields.
+pub const DELIMITER: u8 = b',';
+
+/// The bytes of the UTF-8 byte order mark.
+const BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+
+/// Why the writer stopped.
+pub enum WriteError {
+    /// One rendered record would hold more than its cap.
+    TooBig,
+}
+
+impl WriteError {
+    /// The stable sentence for this refusal, without its final newline.
+    pub fn message(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        match self {
+            WriteError::TooBig => {
+                out.extend_from_slice(b"CSV error: a rendered record is longer than 33554432 bytes");
+            }
+        }
+        out
+    }
+}
+
+/// The bounded CSV writer, holding the record it is rendering.
+pub struct Writer {
+    /// The bytes of the record under construction.
+    bytes: Vec<u8>,
+    /// How many fields the record holds so far.
+    fields: usize,
+    /// The most bytes one rendered record may hold.
+    limit: usize,
+    /// Whether a record has been rendered, which is when the mark loses its protection.
+    emitted: bool,
+}
+
+impl Writer {
+    /// A writer under [`crate::caps::MAX_RENDER_RECORD`].
+    pub fn new() -> Writer {
+        Writer { bytes: Vec::new(), fields: 0, limit: caps::MAX_RENDER_RECORD, emitted: false }
+    }
+
+    /// A writer under `limit` bytes, so a case can pin the cap without 32 MiB of text.
+    pub fn with_limit(limit: usize) -> Writer {
+        Writer { bytes: Vec::new(), fields: 0, limit: limit, emitted: false }
+    }
+
+    /// The bytes of the record rendered so far, which are complete once [`Writer::finish`] ran.
+    pub fn rendered(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+
+    /// Forgets the record that was written, keeping the buffer for the next one.
+    pub fn begin(&mut self) {
+        self.bytes.clear();
+        self.fields = 0;
+    }
+
+    /// Appends one field, quoted when it must be.
+    pub fn field(&mut self, field: &[u8]) -> Result<(), WriteError> {
+        let first = self.fields == 0;
+        if !first {
+            self.push(DELIMITER)?;
+        }
+        self.fields += 1;
+        if self.must_quote(field, first) {
+            self.push(b'"')?;
+            let mut at = 0;
+            while at < field.len() {
+                let byte = field[at];
+                if byte == b'"' {
+                    // A quote of the field is written twice, so the reader gives back one.
+                    self.push(b'"')?;
+                }
+                self.push(byte)?;
+                at += 1;
+            }
+            return self.push(b'"');
+        }
+        let mut at = 0;
+        while at < field.len() {
+            self.push(field[at])?;
+            at += 1;
+        }
+        Ok(())
+    }
+
+    /// Ends the record: a lone empty field is quoted, and one LF is written after everything.
+    ///
+    /// A record of no fields at all -- which no projection of this rewrite writes, but which a test
+    /// can -- is just an LF, and the reader skips it as an empty line.
+    pub fn finish(&mut self) -> Result<(), WriteError> {
+        if self.fields == 1 && self.bytes.is_empty() {
+            self.push(b'"')?;
+            self.push(b'"')?;
+        }
+        self.push(b'\n')?;
+        self.emitted = true;
+        Ok(())
+    }
+
+    /// Whether `field` must be written inside quotes.
+    fn must_quote(&self, field: &[u8], first: bool) -> bool {
+        let mut at = 0;
+        while at < field.len() {
+            if caps::needs_quote(field[at]) {
+                return true;
+            }
+            at += 1;
+        }
+        if first && !self.emitted && begins_with_bom(field) {
+            return true;
+        }
+        // A record's only field, when it holds nothing, is quoted by `finish`, which is when the
+        // record's field count is known.
+        false
+    }
+
+    /// Appends one byte, if the record's budget has room for it.
+    fn push(&mut self, byte: u8) -> Result<(), WriteError> {
+        if !caps::fits(self.bytes.len(), 1, self.limit) {
+            return Err(WriteError::TooBig);
+        }
+        self.bytes.push(byte);
+        Ok(())
+    }
+}
+
+/// Whether `field` begins with the three bytes of the UTF-8 byte order mark.
+fn begins_with_bom(field: &[u8]) -> bool {
+    field.len() >= BOM.len() && field[0] == BOM[0] && field[1] == BOM[1] && field[2] == BOM[2]
+}

@@ -1,0 +1,483 @@
+#![dialect(Rattle)]
+
+//! The engine: a prioritized Thompson simulation over one unit of bytes.
+//!
+//! A thread is an instruction index and the capture slots its path has written. The simulation
+//! keeps its threads in priority order, which is the order in which an ordered backtracking engine
+//! would try them: the earlier alternative of a split first, and the greedy way of a repetition
+//! first. A position's work is the list of threads that were alive at that position; each consumes
+//! a byte, or reaches `Match`, in which case the match is recorded and the threads behind it are
+//! cut, because nothing lower in priority can win against it. Threads that arrive at the same
+//! instruction a second time are dropped, which is what keeps the list finite; a later start is
+//! injected behind the threads that are already running, so an earlier start always wins.
+//!
+//! Anchors see the whole unit: `^` tests the start of the unit or, in multiline mode, the byte
+//! before the position. `.` consumes exactly one valid UTF-8 scalar, and no byte at all when the
+//! byte there does not start one, so malformed input is never matched by `.` and never rewritten.
+//!
+//! A scalar takes up to four bytes and a position moves one byte, so `.` is followed one byte at a
+//! time: a thread that has taken the leading byte of a scalar waits in the list of the next
+//! position with the number of bytes still to come (`Thread::rest`) and the range the next one must
+//! be in. Because every thread moves exactly one byte per position, a thread that started earlier
+//! is never overtaken by one that started later, which is what keeps the order of the search. A
+//! wait is a state of its own, so it is deduplicated by its instruction *and* its `rest`: a thread
+//! at an instruction and one inside a scalar at the same instruction are different states and
+//! never drop each other.
+//!
+//! Each dispatch is counted against the budget of the unit, and a run that exhausts it stops with
+//! `OUT_BUDGET` rather than taking longer. No loop here recurses on the input, so the stack does
+//! not grow with the size of a unit.
+
+use crate::regex::program::{
+    back, class_has, first_arg, instruction, instructions, mul, no_caps, opcode, set_slot, slot,
+    step, sum, Caps, Program, OP_ANY, OP_BYTE, OP_CLASS, OP_END, OP_JUMP, OP_MATCH, OP_SAVE,
+    OP_SPLIT, OP_START,
+};
+
+/// No match anywhere at or after the start.
+pub const OUT_NONE: u8 = 0;
+
+/// A match, whose capture slots are in the outcome.
+pub const OUT_FOUND: u8 = 1;
+
+/// The unit's dispatch budget is spent.
+pub const OUT_BUDGET: u8 = 2;
+
+/// One path through the program: the instruction it is at, and the capture slots it has written.
+/// A thread that is inside a scalar has taken the leading bytes of a `.`, and `rest` says how many
+/// bytes of it are still to come, with `lo` and `hi` the range the next one must be in. A thread
+/// that is at its instruction has `rest` zero, and then `lo` and `hi` mean nothing.
+#[derive(Clone, Copy)]
+pub struct Thread {
+    pub pc: usize,
+    pub caps: Caps,
+    pub rest: usize,
+    pub lo: u8,
+    pub hi: u8,
+}
+
+/// A thread that is at its instruction, and so has to consume something or accept.
+#[total]
+pub fn ready(pc: usize, caps: Caps) -> Thread {
+    Thread { pc, caps, rest: 0, lo: 0, hi: 0 }
+}
+
+/// The key a thread's arrival at a position is deduplicated by: its instruction, and which byte of
+/// a scalar it is waiting for. A waiting thread and a ready one at the same instruction have
+/// different keys, so neither can cut the other.
+#[total]
+fn arrival(program: &Program, thread: &Thread) -> usize {
+    sum(
+        thread.pc / 2,
+        mul(instructions(program.code.as_slice()), thread.rest),
+    )
+}
+
+/// What a search found.
+#[derive(Clone, Copy)]
+pub struct Search {
+    pub kind: u8,
+    pub caps: Caps,
+}
+
+/// How many instructions one unit may still dispatch.
+#[derive(Clone, Copy)]
+pub struct Budget {
+    pub left: usize,
+}
+
+/// One instruction's worth of the budget, spent before the instruction runs.
+#[total]
+fn spend(budget: &mut Budget) -> bool {
+    if budget.left == 0 {
+        return false;
+    }
+    budget.left -= 1;
+    true
+}
+
+/// Marks an instruction as reached at a position, and says whether it already was: `generation` is
+/// that position's own number, so no table has to be cleared between positions.
+#[total]
+fn visited(seen: &mut [usize], at: usize, generation: usize) -> bool {
+    if at < seen.len() {
+        let was = seen[at];
+        seen[at] = generation;
+        return was == generation;
+    }
+    true
+}
+
+/// Whether `^` holds at a position: the start of the unit, or, in multiline mode, just after a
+/// line feed.
+#[total]
+pub fn at_start(program: &Program, unit: &[u8], at: usize) -> bool {
+    if at == 0 {
+        return true;
+    }
+    if !program.multiline {
+        return false;
+    }
+    match unit.get(back(at, 1)) {
+        Some(&byte) => byte == b'\n',
+        None => false,
+    }
+}
+
+/// Whether `$` holds at a position: the end of the unit, or, in multiline mode, just before a
+/// line feed.
+#[total]
+pub fn at_end(program: &Program, unit: &[u8], at: usize) -> bool {
+    if at == unit.len() {
+        return true;
+    }
+    if !program.multiline {
+        return false;
+    }
+    match unit.get(at) {
+        Some(&byte) => byte == b'\n',
+        None => false,
+    }
+}
+
+/// How many bytes the scalar at a leading byte takes, or zero when the byte starts no scalar. The
+/// leading bytes are UTF-8's own: no continuation byte (which is one that starts nothing), no
+/// overlong form, and nothing above `10FFFF`.
+#[total]
+fn scalar_width(first: u8) -> usize {
+    if first < 0x80 {
+        return 1;
+    }
+    if first >= 0xC2 && first <= 0xDF {
+        return 2;
+    }
+    if first >= 0xE0 && first <= 0xEF {
+        return 3;
+    }
+    if first >= 0xF0 && first <= 0xF4 {
+        return 4;
+    }
+    0
+}
+
+/// The range the byte after a leading byte must be in: the narrower one where UTF-8 rules out an
+/// overlong form, a surrogate or a value above `10FFFF`, and `80`..`BF` everywhere else. Every byte
+/// after that one is in `80`..`BF`.
+#[total]
+fn scalar_second(first: u8) -> (u8, u8) {
+    if first == 0xE0 {
+        return (0xA0, 0xBF);
+    }
+    if first == 0xED {
+        return (0x80, 0x9F);
+    }
+    if first == 0xF0 {
+        return (0x90, 0xBF);
+    }
+    if first == 0xF4 {
+        return (0x80, 0x8F);
+    }
+    (0x80, 0xBF)
+}
+
+/// How many bytes the instruction consumes at a position: one when a byte or a class instruction
+/// takes the byte there, and none otherwise. `.` is not here: it starts a scalar, which the scan
+/// follows one byte per position so that no thread can overtake another.
+#[total]
+fn consumed(program: &Program, unit: &[u8], pos: usize, op: usize, arg: usize) -> usize {
+    let Some(&byte) = unit.get(pos) else {
+        return 0;
+    };
+    if op == OP_BYTE {
+        return if byte as usize == arg { 1 } else { 0 };
+    }
+    if op == OP_CLASS {
+        return if class_has(program.classes.as_slice(), arg, byte) {
+            1
+        } else {
+            0
+        };
+    }
+    0
+}
+
+/// Follows the instructions that consume nothing from `from_pc` at `at`, and appends every thread
+/// that has to consume something to `list`, in priority order. Reaching `Match` records the match
+/// and stops, which is what cuts the threads behind it.
+#[total]
+fn close(
+    program: &Program,
+    unit: &[u8],
+    at: usize,
+    from_pc: usize,
+    caps: Caps,
+    seen: &mut [usize],
+    list: &mut Vec<Thread>,
+    stack: &mut Vec<Thread>,
+    found: &mut Option<Caps>,
+    generation: usize,
+    budget: &mut Budget,
+) -> u8 {
+    let code = program.code.as_slice();
+    let words = code.len();
+    // Each arrival adds at most two more, and each instruction runs at most once for a position, so
+    // a closure of `words` words has at most `words + 1` arrivals: `words + 2` of fuel is enough for
+    // every one of them. Fuel is spent on the way, and a closure that somehow ran out would have
+    // dropped a live path, which is a budget failure and never a plain "no match".
+    let mut fuel = sum(words, 2);
+    // A previous closure may have stopped at an accept with lower-priority arrivals still on the
+    // stack. They belong to a path that lost, so they go, and this closure starts from its own.
+    stack.clear();
+    stack.push(ready(from_pc, caps));
+    'closure: loop {
+        if fuel == 0 {
+            return OUT_BUDGET;
+        }
+        fuel -= 1;
+        let Some(thread) = stack.pop() else {
+            break;
+        };
+        if thread.pc >= words {
+            continue;
+        }
+        if visited(seen, thread.pc / 2, generation) {
+            continue;
+        }
+        let Some((first, second)) = instruction(code, thread.pc) else {
+            continue;
+        };
+        if !spend(budget) {
+            return OUT_BUDGET;
+        }
+        let op = opcode(first);
+        let arg = first_arg(first);
+        if op == OP_SAVE {
+            let mut next = thread.caps;
+            set_slot(&mut next, arg, at);
+            stack.push(ready(sum(thread.pc, 2), next));
+        } else if op == OP_SPLIT {
+            stack.push(ready(second, thread.caps));
+            stack.push(ready(arg, thread.caps));
+        } else if op == OP_JUMP {
+            stack.push(ready(arg, thread.caps));
+        } else if op == OP_START {
+            if at_start(program, unit, at) {
+                stack.push(ready(sum(thread.pc, 2), thread.caps));
+            }
+        } else if op == OP_END {
+            if at_end(program, unit, at) {
+                stack.push(ready(sum(thread.pc, 2), thread.caps));
+            }
+        } else if op == OP_MATCH {
+            // A match that a thread reaches here is higher in priority than any match already
+            // recorded: every thread still running was ahead of the ones a match cut. So it takes
+            // the record, which is what makes a greedy repetition reach the last byte it can.
+            let mut caps_at = thread.caps;
+            set_slot(&mut caps_at, 1, at);
+            *found = Some(caps_at);
+            return OUT_FOUND;
+        } else {
+            list.push(thread);
+        }
+    }
+    OUT_NONE
+}
+
+/// The leftmost match at or after `from`, with its capture slots. An empty match at a position is
+/// a match like any other; the caller decides whether it may stand.
+#[total]
+pub fn search(program: &Program, unit: &[u8], from: usize, budget: &mut Budget) -> Search {
+    let mut outcome = Search { kind: OUT_NONE, caps: no_caps() };
+    let mut found: Option<Caps> = None;
+    let words = program.code.len();
+    if words == 0 || from > unit.len() {
+        return outcome;
+    }
+    // Four keys for each instruction: one for a thread that is at it, and one for each of the three
+    // bytes of a scalar it can still be waiting for.
+    let mut seen: Vec<usize> = Vec::new();
+    let mut keys = mul(instructions(program.code.as_slice()), 4);
+    while keys > 0 {
+        seen.push(usize::MAX);
+        keys -= 1;
+    }
+    let mut clist: Vec<Thread> = Vec::new();
+    let mut nlist: Vec<Thread> = Vec::new();
+    let mut stack: Vec<Thread> = Vec::new();
+    let mut pos = from;
+    'positions: loop {
+        // A later start is a lower-priority thread, and there is none once a match is recorded.
+        if found.is_none() {
+            let mut seed = no_caps();
+            set_slot(&mut seed, 0, pos);
+            let closed = close(
+                program,
+                unit,
+                pos,
+                0,
+                seed,
+                seen.as_mut_slice(),
+                &mut clist,
+                &mut stack,
+                &mut found,
+                step(pos),
+                budget,
+            );
+            if closed == OUT_BUDGET {
+                outcome.kind = OUT_BUDGET;
+                return outcome;
+            }
+        }
+        if clist.len() == 0 && found.is_some() {
+            break;
+        }
+        let mut cut = false;
+        let mut at = 0;
+        'threads: while at < clist.len() {
+            if cut {
+                break;
+            }
+            let Some(thread) = clist.get(at) else {
+                break;
+            };
+            at += 1;
+            if !spend(budget) {
+                outcome.kind = OUT_BUDGET;
+                return outcome;
+            }
+            // Every thread that takes something here takes exactly one byte, so all of them are
+            // alive at the next position and none can overtake another.
+            let next = step(pos);
+            let generation = step(next);
+            if thread.rest > 0 {
+                // A thread inside a scalar: the byte here is one of its bytes, or the thread is
+                // gone. The bytes after the second are all in `80`..`BF`.
+                let Some(&byte) = unit.get(pos) else {
+                    continue;
+                };
+                if byte < thread.lo || byte > thread.hi {
+                    continue;
+                }
+                let left = thread.rest - 1;
+                if left > 0 {
+                    let waiting = Thread {
+                        pc: thread.pc,
+                        caps: thread.caps,
+                        rest: left,
+                        lo: 0x80,
+                        hi: 0xBF,
+                    };
+                    if !visited(seen.as_mut_slice(), arrival(program, &waiting), generation) {
+                        nlist.push(waiting);
+                    }
+                    continue;
+                }
+            } else {
+                let Some((first, second)) = instruction(program.code.as_slice(), thread.pc) else {
+                    continue;
+                };
+                let op = opcode(first);
+                let arg = first_arg(first);
+                let _ = second;
+                if op == OP_MATCH {
+                    let mut caps = thread.caps;
+                    set_slot(&mut caps, 1, pos);
+                    found = Some(caps);
+                    cut = true;
+                    continue;
+                }
+                if op == OP_ANY {
+                    // `.` starts one valid UTF-8 scalar: a line feed is not one unless `s` says so,
+                    // and neither is a byte that starts no scalar. The bytes after the first are
+                    // taken one position each, which is what keeps the order of the threads.
+                    let Some(&byte) = unit.get(pos) else {
+                        continue;
+                    };
+                    if byte == b'\n' && !program.dotall {
+                        continue;
+                    }
+                    let width = scalar_width(byte);
+                    if width == 0 {
+                        continue;
+                    }
+                    if width > 1 {
+                        let (lo, hi) = scalar_second(byte);
+                        let waiting = Thread {
+                            pc: thread.pc,
+                            caps: thread.caps,
+                            rest: width - 1,
+                            lo,
+                            hi,
+                        };
+                        if !visited(seen.as_mut_slice(), arrival(program, &waiting), generation) {
+                            nlist.push(waiting);
+                        }
+                        continue;
+                    }
+                } else if consumed(program, unit, pos, op, arg) == 0 {
+                    continue;
+                }
+            }
+            let closed = close(
+                program,
+                unit,
+                next,
+                sum(thread.pc, 2),
+                thread.caps,
+                seen.as_mut_slice(),
+                &mut nlist,
+                &mut stack,
+                &mut found,
+                generation,
+                budget,
+            );
+            if closed == OUT_BUDGET {
+                outcome.kind = OUT_BUDGET;
+                return outcome;
+            }
+            if closed == OUT_FOUND {
+                cut = true;
+            }
+        }
+        clist.clear();
+        clist.extend_from_slice(nlist.as_slice());
+        nlist.clear();
+        if program.code.len() == 0 {
+            break;
+        }
+        if pos >= unit.len() {
+            break;
+        }
+        pos += 1;
+    }
+    match found {
+        Some(caps) => {
+            outcome.kind = OUT_FOUND;
+            outcome.caps = caps;
+            outcome
+        }
+        None => outcome,
+    }
+}
+
+/// The bytes a group's slots name, when both are written and ordered.
+#[total]
+pub fn captured<'a>(unit: &'a [u8], caps: &Caps, group: usize) -> Option<&'a [u8]> {
+    let start = slot(caps, mul(group, 2))?;
+    let end = slot(caps, sum(mul(group, 2), 1))?;
+    if start == usize::MAX || end == usize::MAX || start > end {
+        return None;
+    }
+    unit.get(start..end)
+}
+
+/// The bytes a group's slots name, for the tests.
+#[total]
+pub fn group_bytes<'a>(unit: &'a [u8], caps: &Caps, group: usize) -> Option<&'a [u8]> {
+    let start = slot(caps, mul(group, 2))?;
+    let end = slot(caps, sum(mul(group, 2), 1))?;
+    if start == usize::MAX || end == usize::MAX || start > end {
+        return None;
+    }
+    unit.get(start..end)
+}

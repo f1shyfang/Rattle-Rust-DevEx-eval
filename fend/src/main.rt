@@ -1,0 +1,44 @@
+#![targets("x86_64-linux")]
+
+//! `fend`: a unit-aware calculator with exact rationals.
+//!
+//! Milestone 1 is the numeric core. `number` is the exact value: a canonical fraction with a signed
+//! flag, a magnitude and a positive denominator, all magnitudes at most `number::LIMIT`, and the
+//! checked arithmetic that combines two of them. `parse` reads a decimal literal into such a value,
+//! and `format` turns one into digit text, never through a float. `main` is a stub until the command
+//! line milestone.
+//!
+//! `number` is plain Rattle: its contracts are proved, and `README.md` says exactly what they claim.
+//! `parse` and `format` are in the Rust dialect, where an arithmetic overflow aborts instead of
+//! asking for a proof; their behaviour is what `tests.rt` checks, against the Rust fend's own text.
+//!
+//! Milestone 2 adds the expression front end. `lexer` turns an ASCII source into tokens with byte
+//! spans, `parser` runs an iterative shunting-yard pass into one bounded flat postfix AST, and
+//! `eval` walks that AST with an explicit stack.
+//!
+//! Milestone 3 adds the units. `units` holds the model: a [`units::Dimension`] vector of bounded
+//! exponents, the exact scale table behind [`units::Name`], the [`units::Display`] that says how an
+//! answer is written, and [`units::Quantity`], a canonical SI magnitude with a dimension and a
+//! display. It is plain Rattle and `#[total]`, like `number`; `parser` resolves a unit identifier to
+//! its name and a conversion target to its display, `eval` walks the same flat AST over quantities,
+//! and `format` writes the magnitude and the unit text.
+
+mod cli;
+mod eval;
+mod format;
+mod lexer;
+mod number;
+mod parse;
+mod parser;
+mod units;
+
+#[cfg(test)]
+mod grammar_tests;
+#[cfg(test)]
+mod tests;
+
+/// Runs the command line: status 0 for success, 1 for the first failure.
+#[unconfined]
+fn main() -> u8 {
+    cli::run()
+}

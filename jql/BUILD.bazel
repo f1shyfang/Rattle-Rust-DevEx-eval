@@ -1,0 +1,17 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_test")
+
+# The `jql` program: `src/main.rt`, with the bounded core in `src/bounds.rt`. Nothing is exempt from
+# its proofs: the crate and every crate below it are proved by `bazel build //:jql`.
+rattle_binary(
+    name = "jql",
+    deps = [
+        "@rattle//library/std",
+    ],
+)
+
+# The crate's `#[test]` functions, run by `bazel test //:jql_test`.
+rattle_test(
+    name = "jql_test",
+    crate = ":jql",
+    size = "small",
+)

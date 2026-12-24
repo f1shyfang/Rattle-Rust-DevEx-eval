@@ -1,0 +1,214 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Replace ⦃this_target : ThisTarget⦄ where
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_clones
+from Rattle.core.specs.Sequences.Slice use Gets
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌≤◌
+from Rattle.sd.specs use matches_at, resume
+from std.Bool use Bool, false, true
+from Rattle.sd.crate.needs use
+    replace-replace_into-returns-then-not-allowed-1-goal,
+    replace-replace_into-scan-preserved-goal,
+    replace-replace_into-scan-preserved-2-goal
+from Rattle.sd.crate.proofs use fuel-suc, is-empty-false, length-drop, matches-nil,
+    measure-drop-find, resume-copied-skip, resume-copied-unmatched, resume-denied, resume-dropped,
+    resume-matched, resume-unfolds, source-pos, walk-zero
+from native.List use drop, length, take
+from std.List use List, [], append_assoc, append-nil, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub replace-replace_into-returns-then-not-allowed-1 {𝓁} :
+    replace-replace_into-returns-then-not-allowed-1-goal {𝓁}
+replace-replace_into-returns-then-not-allowed-1 known =
+    grind only (equal_clones, append-nil, resume-denied, known.scan.invariant,
+      known.extend_from_slice.ensures.value, known.if-not-allowed-1.is,
+      known.allowed.ensures.value) steps 12800000
+
+-- The two ways of the `if empty(find)` join, each a step of the scan: the first replaces an empty
+-- `find` where it stands, and the second replaces a `find` of a byte or more and goes on after it.
+
+pub replace-replace_into-scan-preserved {𝓁} :
+    replace-replace_into-scan-preserved-goal {𝓁}
+replace-replace_into-scan-preserved known =
+    let made-suc : known.made.result ≡ suc known.scan.made = known.made.is ∙ grind in
+    let appends : known.borrow-extend_from_slice-then-starts_with.new
+        ≡ known.scan.out ++ known.args.replacement.now
+        = known.extend_from_slice-then-starts_with.ensures.value.2
+          ∙ ap (λ t. known.scan.out ++ t)
+              (equal_clones known.args.replacement.now
+                known.extend_from_slice-then-starts_with.ensures.value.0
+                known.extend_from_slice-then-starts_with.ensures.value.1) in
+    elim known.if-empty.branch [
+      inl way ↦
+        let rest-same : known.if-empty.rest.now ≡ known.scan.rest.now
+            = ap (λ r. r.now) way.rest-is in
+        let resumes : known.args.replacement.now
+              ++ resume known.args.find.now known.args.replacement.now known.args.limit
+                   (suc known.scan.made) true known.scan.rest.now
+            ≡ resume known.args.find.now known.args.replacement.now known.args.limit
+                known.scan.made known.scan.skip known.scan.rest.now
+            = resume-matched known.args.find.now known.args.replacement.now known.args.limit
+                known.scan.made known.scan.skip known.scan.rest.now
+                (sym known.allowed.ensures.value ∙ known.if-not-allowed-1.is)
+                known.if-not-skip.is
+                (grind only (known.starts_with.ensures.value, known.if-starts_with.is))
+                (sym known.empty.ensures.value ∙ way.if-empty.is) in
+        ( ap (λ k. known.borrow-extend_from_slice-then-starts_with.new
+              ++ resume known.args.find.now known.args.replacement.now known.args.limit k
+                   known.if-empty.skip known.if-empty.rest.now) made-suc
+          ∙ ap (λ b. known.borrow-extend_from_slice-then-starts_with.new
+              ++ resume known.args.find.now known.args.replacement.now known.args.limit
+                   (suc known.scan.made) b known.if-empty.rest.now) way.skip-is
+          ∙ ap (λ t. known.borrow-extend_from_slice-then-starts_with.new
+              ++ resume known.args.find.now known.args.replacement.now known.args.limit
+                   (suc known.scan.made) true t) rest-same
+          ∙ ap (λ o. o ++ resume known.args.find.now known.args.replacement.now
+              known.args.limit (suc known.scan.made) true known.scan.rest.now) appends
+          ∙ append_assoc known.scan.out known.args.replacement.now
+              (resume known.args.find.now known.args.replacement.now known.args.limit
+                (suc known.scan.made) true known.scan.rest.now)
+          ∙ ap (λ t. known.scan.out ++ t) resumes
+          ∙ known.scan.invariant.0
+        , grind only (known.scan.invariant, known.if-not-skip.is, known.made.is,
+            way.skip-is, way.rest-is) )
+    | inr way ↦
+        let rest-same : known.if-empty.rest.now ≡ way.in-Some.field-0.1.now
+            = ap (λ r. r.now) way.rest-is in
+        let unskipped : known.if-empty.skip ≡ false
+            = way.skip-is ∙ known.if-not-skip.is in
+        let picked : (way.len.result ≤ length known.scan.rest.now)
+              × ((way.in-Some.field-0.0.now ≡ take way.len.result known.scan.rest.now)
+                × (way.in-Some.field-0.1.now ≡ drop way.len.result known.scan.rest.now))
+            = subst
+                (λ o. Gets (way.len.result ≤ length known.scan.rest.now)
+                  (λ it. (it.0.now ≡ take way.len.result known.scan.rest.now)
+                    × (it.1.now ≡ drop way.len.result known.scan.rest.now)) o)
+                way.in-Some.is way.split_at_checked-tail.ensures.value in
+        let dropped : way.in-Some.field-0.1.now
+              ≡ drop (length known.args.find.now) known.scan.rest.now
+            = subst
+                (λ k. (way.in-Some.field-0.1.now ≡ drop k known.scan.rest.now))
+                way.len.ensures.value picked.1.1 in
+        let resumes : known.args.replacement.now
+              ++ resume known.args.find.now known.args.replacement.now known.args.limit
+                   (suc known.scan.made) false
+                   (drop (length known.args.find.now) known.scan.rest.now)
+            ≡ resume known.args.find.now known.args.replacement.now known.args.limit
+                known.scan.made known.scan.skip known.scan.rest.now
+            = resume-dropped known.args.find.now known.args.replacement.now known.args.limit
+                known.scan.made known.scan.skip known.scan.rest.now
+                (sym known.allowed.ensures.value ∙ known.if-not-allowed-1.is)
+                known.if-not-skip.is
+                (grind only (known.starts_with.ensures.value, known.if-starts_with.is))
+                (sym known.empty.ensures.value ∙ way.if-empty.is) in
+        ( ap (λ k. known.borrow-extend_from_slice-then-starts_with.new
+              ++ resume known.args.find.now known.args.replacement.now known.args.limit k
+                   known.if-empty.skip known.if-empty.rest.now) made-suc
+          ∙ ap (λ b. known.borrow-extend_from_slice-then-starts_with.new
+              ++ resume known.args.find.now known.args.replacement.now known.args.limit
+                   (suc known.scan.made) b known.if-empty.rest.now) unskipped
+          ∙ ap (λ t. known.borrow-extend_from_slice-then-starts_with.new
+              ++ resume known.args.find.now known.args.replacement.now known.args.limit
+                   (suc known.scan.made) false t) rest-same
+          ∙ ap (λ t. known.borrow-extend_from_slice-then-starts_with.new
+              ++ resume known.args.find.now known.args.replacement.now known.args.limit
+                   (suc known.scan.made) false t) dropped
+          ∙ ap (λ o. o ++ resume known.args.find.now known.args.replacement.now
+              known.args.limit (suc known.scan.made) false
+              (drop (length known.args.find.now) known.scan.rest.now)) appends
+          ∙ append_assoc known.scan.out known.args.replacement.now
+              (resume known.args.find.now known.args.replacement.now known.args.limit
+                (suc known.scan.made) false
+                (drop (length known.args.find.now) known.scan.rest.now))
+          ∙ ap (λ t. known.scan.out ++ t) resumes
+          ∙ known.scan.invariant.0
+        , grind only (known.scan.invariant, known.if-not-skip.is, known.made.is, unskipped,
+            known.empty.ensures.value, known.if-empty, way.if-empty, way.len.ensures.value,
+            way.len, way.split_at_checked-tail, way.in-Some, way.rest-is, length-drop,
+            is-empty-false, picked, dropped, rest-same) steps 12800000 )
+    ]
+
+-- A step that copies one byte: it appends that byte and moves the rest on by one. `skip` was true,
+-- or `matches_at` said there is no match here.
+
+pub replace-replace_into-scan-preserved-2 {𝓁} :
+    replace-replace_into-scan-preserved-2-goal {𝓁}
+replace-replace_into-scan-preserved-2 known =
+    let appends : known.borrow-push.new
+        ≡ known.scan.out ++ [ known.in-Some-split_first.field-0.0.now ]
+        = known.push.ensures.value in
+    let picked : (0 < length known.scan.rest.now)
+          × (known.scan.rest.now
+            ≡ known.in-Some-split_first.field-0.0.now ∷ known.in-Some-split_first.field-0.1.now)
+        = subst
+            (λ o. Gets (0 < length known.scan.rest.now)
+              (λ it. known.scan.rest.now ≡ it.0.now ∷ it.1.now) o)
+            known.in-Some-split_first.is known.split_first-first.ensures.value in
+    let divided : known.scan.rest.now
+        ≡ known.in-Some-split_first.field-0.0.now ∷ known.in-Some-split_first.field-0.1.now
+        = picked.1 in
+    let first-is : [ known.in-Some-split_first.field-0.0.now ]
+        ≡ take 1 known.scan.rest.now
+        = sym (ap (λ l. take 1 l) divided) in
+    let dropped : known.in-Some-split_first.field-0.1.now
+        ≡ drop 1 known.scan.rest.now
+        = sym (ap (λ l. drop 1 l) divided) in
+    elim known.not-then-not-skip.branch [
+      inl way ↦
+        let resumes : take 1 known.scan.rest.now
+              ++ resume known.args.find.now known.args.replacement.now known.args.limit
+                   known.scan.made false (drop 1 known.scan.rest.now)
+            ≡ resume known.args.find.now known.args.replacement.now known.args.limit
+                known.scan.made known.scan.skip known.scan.rest.now
+            = resume-copied-skip known.args.find.now known.args.replacement.now known.args.limit
+                known.scan.made known.scan.skip known.scan.rest.now
+                (sym known.allowed.ensures.value ∙ known.if-not-allowed-1.is)
+                way.if-not-skip.is
+                (grind only (divided)) in
+        ( ap (λ o. o ++ resume known.args.find.now known.args.replacement.now
+              known.args.limit known.scan.made false known.in-Some-split_first.field-0.1.now)
+              appends
+          ∙ ap (λ t. (known.scan.out ++ t)
+              ++ resume known.args.find.now known.args.replacement.now known.args.limit
+                   known.scan.made false known.in-Some-split_first.field-0.1.now) first-is
+          ∙ ap (λ r. (known.scan.out ++ take 1 known.scan.rest.now)
+              ++ resume known.args.find.now known.args.replacement.now known.args.limit
+                   known.scan.made false r) dropped
+          ∙ append_assoc known.scan.out (take 1 known.scan.rest.now)
+              (resume known.args.find.now known.args.replacement.now known.args.limit
+                known.scan.made false (drop 1 known.scan.rest.now))
+          ∙ ap (λ t. known.scan.out ++ t) resumes
+          ∙ known.scan.invariant.0
+        , grind only (known.scan.invariant, way.if-not-skip.is, known.in-Some-split_first,
+            known.split_first-first, picked, divided, dropped, first-is, length-drop)
+            steps 12800000 )
+    | inr way ↦
+        let resumes : take 1 known.scan.rest.now
+              ++ resume known.args.find.now known.args.replacement.now known.args.limit
+                   known.scan.made false (drop 1 known.scan.rest.now)
+            ≡ resume known.args.find.now known.args.replacement.now known.args.limit
+                known.scan.made known.scan.skip known.scan.rest.now
+            = resume-copied-unmatched known.args.find.now known.args.replacement.now
+                known.args.limit known.scan.made known.scan.skip known.scan.rest.now
+                (sym known.allowed.ensures.value ∙ known.if-not-allowed-1.is)
+                way.if-not-skip.is
+                (grind only (way.starts_with.ensures.value, way.if-starts_with.is))
+                (grind only (divided)) in
+        ( ap (λ o. o ++ resume known.args.find.now known.args.replacement.now
+              known.args.limit known.scan.made false known.in-Some-split_first.field-0.1.now)
+              appends
+          ∙ ap (λ t. (known.scan.out ++ t)
+              ++ resume known.args.find.now known.args.replacement.now known.args.limit
+                   known.scan.made false known.in-Some-split_first.field-0.1.now) first-is
+          ∙ ap (λ r. (known.scan.out ++ take 1 known.scan.rest.now)
+              ++ resume known.args.find.now known.args.replacement.now known.args.limit
+                   known.scan.made false r) dropped
+          ∙ append_assoc known.scan.out (take 1 known.scan.rest.now)
+              (resume known.args.find.now known.args.replacement.now known.args.limit
+                known.scan.made false (drop 1 known.scan.rest.now))
+          ∙ ap (λ t. known.scan.out ++ t) resumes
+          ∙ known.scan.invariant.0
+        , grind only (known.scan.invariant, way.if-not-skip.is, known.in-Some-split_first,
+            known.split_first-first, picked, divided, dropped, first-is, length-drop)
+            steps 12800000 )
+    ]

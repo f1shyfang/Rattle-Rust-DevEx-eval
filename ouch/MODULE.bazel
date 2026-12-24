@@ -1,0 +1,7 @@
+# The caller module override is portable: pass it at invocation, for example
+#   --override_module=rattle=/absolute/path/to/rattle/rattle
+# which takes precedence over the relative fallback below.
+
+bazel_dep(name = "rattle")
+
+local_path_override(module_name = "rattle", path = "../../rattle/rattle")

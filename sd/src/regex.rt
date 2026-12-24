@@ -1,0 +1,213 @@
+#![dialect(Rattle)]
+
+//! The regular expression engine: a pattern becomes validated bytecode, and a unit of bytes is
+//! rewritten through it.
+//!
+//! `compile` is the whole front end: it reads the flags, parses the pattern in the supported
+//! subset, compiles the tree, and checks the code it produced against the caps. It is the only
+//! place a pattern is read, so a pattern this build will not run is refused before any file is
+//! touched.
+//!
+//! `replace_unit` is the whole back end for one unit: leftmost, first-alternative matches, a
+//! template expansion for each, the input's bytes between them, and the limits — the unit's
+//! dispatch budget and its output cap.
+
+mod emit;
+mod parse;
+pub mod program;
+mod template;
+mod vm;
+
+use crate::regex::program::{slot, step, sum};
+use crate::regex::vm::{search, Budget, OUT_BUDGET, OUT_FOUND};
+
+pub use crate::regex::emit::compile as compile_tree;
+pub use crate::regex::parse::parse as parse_pattern;
+pub use crate::regex::parse::problem;
+pub use crate::regex::program::{
+    append_within, no_caps, Caps, PKind, Problem, Program, MAX_CLASSES, MAX_CODE, MAX_DEPTH, MAX_DISPATCH,
+    MAX_GROUPS, MAX_OUTPUT, MAX_PATTERN, MAX_TEMPLATE, MAX_TOTAL, MAX_UNIT, NOWHERE, OP_ANY,
+    OP_BYTE, OP_CLASS, OP_END, OP_JUMP, OP_MATCH, OP_SAVE, OP_SPLIT, OP_START, SLOTS,
+};
+pub use crate::regex::template::{
+    empty as empty_template, expand as expand_template, tokenize as tokenize_template,
+    unescape as unescape_template, validate as validate_template, Ambiguous, BadEscape, Piece,
+    Template,
+};
+pub use crate::regex::vm::{at_end, at_start};
+
+/// The unit was rewritten within every limit.
+pub const LIMIT_NONE: u8 = 0;
+
+/// The unit's dispatch budget is spent.
+pub const LIMIT_DISPATCH: u8 = 1;
+
+/// The unit's output grew past its cap.
+pub const LIMIT_OUTPUT: u8 = 2;
+
+/// The unit is larger than a unit may be.
+pub const LIMIT_UNIT: u8 = 3;
+
+/// The replacement is larger than a replacement may be.
+pub const LIMIT_TEMPLATE: u8 = 4;
+
+/// One run's input grew past its total cap.
+pub const LIMIT_TOTAL: u8 = 5;
+
+/// Reads a pattern and its flags into a program, or says what is wrong with them.
+///
+/// The flags are `c`, `e`, `m` and `s`, in any order and any number of times: multiline is on
+/// unless `e` turns it off or `s` turns it off without an `m` to keep it, and `s` makes `.` match
+/// a line feed. Any other flag is refused.
+///
+/// A program this accepts has passed `valid`: `emit::compile` runs that check over the code it
+/// built and refuses the pattern when it fails. What this clause carries out is what that check
+/// proves of an accepted program -- at most `MAX_WORDS` words of code and at most `MAX_GROUPS`
+/// groups -- so a compiled pattern is inside the caps the rest of the engine reads its buffers
+/// from, rather than only inside them because the compiler believed so.
+#[total]
+pub fn compile(pattern: &[u8], flags: &[u8]) -> Result<Program, Problem>
+    ensures bounds {
+        elim result [
+          | Ok program ↦
+              length program.code ≤ types.regex-program-MAX_WORDS
+              × program.groups ≤ types.regex-program-MAX_GROUPS
+          | Err _ ↦ ⊤ ]
+    }
+{
+    let mut has_m = false;
+    let mut has_e = false;
+    let mut has_s = false;
+    let mut at = 0;
+    while at < flags.len() {
+        let Some(&flag) = flags.get(at) else {
+            break;
+        };
+        if flag == b'm' {
+            has_m = true;
+        } else if flag == b'e' {
+            has_e = true;
+        } else if flag == b's' {
+            has_s = true;
+        } else if flag != b'c' {
+            return Err(problem(at, step(at), PKind::FlagUnsupported));
+        }
+        at += 1;
+    }
+    let dotall = has_s;
+    let multiline = !has_e && !(has_s && !has_m);
+    let tree = parse_pattern(pattern)?;
+    compile_tree(&tree, multiline, dotall)
+}
+
+/// The start of a match, from its first slot.
+#[total]
+fn span_start(caps: &Caps) -> usize {
+    match slot(caps, 0) {
+        Some(value) if value != NOWHERE => value,
+        _ => 0,
+    }
+}
+
+/// The end of a match, from its second slot.
+#[total]
+fn span_end(caps: &Caps) -> usize {
+    match slot(caps, 1) {
+        Some(value) if value != NOWHERE => value,
+        _ => 0,
+    }
+}
+
+/// Appends every byte of `unit`, with each match replaced by the template's expansion, and stops
+/// the scan after `limit` replacements, where a `limit` of 0 means no limit.
+///
+/// The next search begins where the last match ended. A match that is empty exactly there is not
+/// yielded again: the scan retries one byte later, and stops at the end of the unit. An empty
+/// match at the first position of a unit does count, and so does one at the end.
+#[total]
+pub fn replace_unit(
+    program: &Program,
+    template: &Template,
+    limit: usize,
+    unit: &[u8],
+    out: &mut Vec<u8>,
+) -> u8 {
+    if unit.len() > MAX_UNIT {
+        return LIMIT_UNIT;
+    }
+    if template.text.len() > MAX_TEMPLATE {
+        return LIMIT_TEMPLATE;
+    }
+    let mut budget = Budget { left: MAX_DISPATCH };
+    let mut search_start = 0;
+    let mut emitted = 0;
+    let mut made = 0;
+    let mut last_end = NOWHERE;
+    let mut fuel = sum(unit.len(), 2);
+    'scan: loop {
+        if limit != 0 && made >= limit {
+            break;
+        }
+        if fuel == 0 {
+            break;
+        }
+        fuel -= 1;
+        let found = search(program, unit, search_start, &mut budget);
+        if found.kind == OUT_BUDGET {
+            return LIMIT_DISPATCH;
+        }
+        if found.kind != OUT_FOUND {
+            break;
+        }
+        let mut caps = found.caps;
+        let mut start = span_start(&caps);
+        let mut end = span_end(&caps);
+        if start == end && last_end == end {
+            if search_start >= unit.len() {
+                break;
+            }
+            search_start = step(search_start);
+            let again = search(program, unit, search_start, &mut budget);
+            if again.kind == OUT_BUDGET {
+                return LIMIT_DISPATCH;
+            }
+            if again.kind != OUT_FOUND {
+                break;
+            }
+            caps = again.caps;
+            start = span_start(&caps);
+            end = span_end(&caps);
+        }
+        if start > emitted {
+            if let Some(bytes) = unit.get(emitted..start) {
+                // The bytes between matches are copied only when the output has room for them, so
+                // the buffer never grows past the cap, not even for a moment.
+                if !append_within(out, bytes, MAX_OUTPUT) {
+                    return LIMIT_OUTPUT;
+                }
+            }
+        }
+        match crate::regex::template::expand(template, &caps, unit, out) {
+            Ok(()) => {}
+            Err(_) => return LIMIT_OUTPUT,
+        }
+        emitted = end;
+        search_start = end;
+        last_end = end;
+        made = step(made);
+    }
+    if emitted < unit.len() {
+        if let Some(bytes) = unit.get(emitted..) {
+            if !append_within(out, bytes, MAX_OUTPUT) {
+                return LIMIT_OUTPUT;
+            }
+        }
+    }
+    LIMIT_NONE
+}
+
+/// How many slots a match has, for a caller that sizes a buffer.
+#[total]
+pub fn slots() -> usize {
+    SLOTS
+}

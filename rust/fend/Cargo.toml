@@ -1,0 +1,9 @@
+[package]
+name = "fend"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "Exact rational core for a unit-aware calculator"
+publish = false
+
+[dependencies]

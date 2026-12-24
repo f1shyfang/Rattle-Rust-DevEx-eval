@@ -1,0 +1,56 @@
+#![dialect(Rust)]
+
+//! The codec `ouch` is built on: raw deflate, and its inverse.
+//!
+//! The implementation is Rattle's own verified zlib, `examples/zlib/variants/faster`, which
+//! encodes with `Kernels::None` and carries the proofs of both directions. This module is the one
+//! wrapper the crate puts over it, and it states the two facts an archive layer needs:
+//!
+//! - [`deflate`] writes a raw deflate stream into a buffer that holds at least
+//!   `n + 5 * (n / 65535 + 1)` bytes, where `n` is the input's length, and answers how many bytes
+//!   it wrote. That bound is the deflate format's own: a stored block can cost five bytes of
+//!   header and trailer for every 65535 bytes it carries, and no encoding costs more.
+//! - [`inflate`] reads one whole stream and answers `(decoded_bytes, consumed_bytes)`: what it
+//!   wrote to the output and how much of the input the stream took, so a caller that reads a
+//!   stream out of a larger file knows where the next one starts.
+//!
+//! A stream that does not decode is [`Error`], which is the implementation's own refusal: an
+//! invalid stream, or one whose decoded bytes do not fit the output.
+//!
+//! `deflate` requires the bound because the buffer is the caller's: a short buffer is a mistake in
+//! the caller, not a stream it can refuse. The proof of that requirement is the callee's own
+//! contract -- the same bound, spelled `deflate_bound` -- so a call whose buffer is too short does
+//! not build. Both directions state that contract, `Deflated` and `Inflates`, as their `ensures`, so
+//! every caller of this crate's wrapper gets the zlib implementation's own facts and not a promise
+//! that this module made up. `gzip`'s [`crate::gzip::frame_bound`] is `deflate_bound` plus this
+//! format's eighteen framing bytes, which is why the two numbers agree by construction.
+
+pub use codec::Error;
+use codec::{deflate as encode, inflate as decode};
+
+ghost { from Rattle.common.specs.Claims use Deflated, Inflates, deflate_bound };
+
+/// The raw deflate encoding of `data` at compression `level`, in `out`.
+///
+/// `out` holds at least `length data + 5 * (length data / 65535 + 1)` bytes: the deflate format's
+/// own upper bound on one stream, which the implementation proves. The answer is the number of
+/// bytes written, and a stream is never longer than that bound.
+pub fn deflate(data: &[u8], level: u8, out: &mut [u8]) -> usize
+    requires {
+        deflate_bound (length data.now) ≤ length out.old
+    }
+    ensures { Deflated data.now out.new result }
+{
+    encode(data, level, out)
+}
+
+/// One raw deflate stream decoded from `input` into `out`.
+///
+/// The answer's first number is the bytes written to `out`, and the second the bytes of `input`
+/// that the stream took, so `input` may hold more than one stream. A stream that does not decode,
+/// or whose decoded bytes do not fit, is [`Error`].
+pub fn inflate(input: &[u8], out: &mut [u8]) -> Result<(usize, usize), Error>
+    ensures { Inflates input.now out.new result }
+{
+    decode(input, out)
+}

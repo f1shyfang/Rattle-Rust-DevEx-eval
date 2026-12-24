@@ -1,0 +1,707 @@
+#![dialect(Rust)]
+
+//! The bounded CSV reader: a confined decoder, and the transport that feeds it.
+//!
+//! # Two pieces
+//!
+//! [`Decoder`] is the state machine. It is handed one byte at a time and answers whether that byte
+//! ended a record, so it does no IO of its own and a test can drive it directly. [`Reader`] owns the
+//! transport -- a plain file, standard input, or a buffer -- and reads a chunk at a time, handing
+//! every byte to the decoder. The chunking cannot reach the decoder, because a byte is the
+//! decoder's unit: however the input is split into reads, the bytes arrive in the same order and the
+//! decoder reaches the same states. That is why the records and the offsets of a refusal do not
+//! depend on how the transport chopped the input.
+//!
+//! Nothing is read whole. [`CHUNK`] bytes are read at a time, so a run's memory is one chunk, one
+//! record and one rendered record, whatever the input's length.
+//!
+//! # The record
+//!
+//! A [`Record`] holds one buffer of field bytes and one vector of field ends, so a field is a
+//! *span* of the buffer: field `i` is `bytes[ends[i - 1]..ends[i]]`, read through
+//! `caps::span_within`. Both vectors are cleared and reused for the next record. A record always
+//! holds at least one field, because a record that holds none is an empty physical line, and those
+//! are skipped rather than reported. Bytes are bytes: a NUL and a byte that no UTF-8 encoding can
+//! produce are copied through unchanged and never interpreted.
+//!
+//! # The state machine
+//!
+//! The decoder does not spell its own transitions. [`crate::caps::decoder_state`] says which state a
+//! byte leads to and [`crate::caps::decoder_action`] says what the byte does, and both are proved
+//! against `specs.Csv`. The states are `START` (no byte of a record yet, where an empty line is
+//! skipped), `FIELD` (a field began and holds nothing), `UNQUOTED`, `QUOTED`, `POSTQUOTE` and
+//! `PENDING_CR` (a CR outside quotes). A record ends at an LF, at a CRLF or at a bare CR, so all
+//! three are equally a terminator; a CR that ends a record and a CR that begins an empty line both
+//! lead to `PENDING_CR`, since the LF after either ends the line and any other byte begins a record
+//! and is read again. A blank physical line is skipped wherever it stands, a record's last field may
+//! be empty, and `a,` holds two fields while `""` holds one.
+//!
+//! # What is refused, and what is recovered
+//!
+//! Three shapes are refused rather than repaired, each reported with the logical record it stands
+//! in (one-based, over the records the reader emits) and the byte offset of the byte that broke it
+//! (zero-based, over the whole input, the byte order mark included when there is one):
+//!
+//! - a quote inside unquoted data, as in `a"b`;
+//! - text after a closing quote, as in `"a"b`;
+//! - the end of the input inside a quoted field, as in `"a`.
+//!
+//! The oracle instead recovers from all three, and `README.md` records that difference. A doubled
+//! quote inside a quoted field is not a fourth case: `"a""b"` is the one field `a"b`.
+//!
+//! # What is charged
+//!
+//! Two caps bound one record, and both are checked *before* the thing that would grow, so a record
+//! can neither pass a cap nor wrap a counter:
+//!
+//! - [`crate::caps::MAX_FIELDS`] fields, charged with `caps::admits_field` as each field ends, and
+//!   asked for one field more as soon as a separator stands;
+//! - [`crate::caps::MAX_RECORD_BYTES`] bytes, charged with `caps::admits_byte` on every byte that
+//!   stands between the record's two ends: its field bytes, its quotes, and the separators between
+//!   its fields. The record's terminator -- the LF, the CRLF or the bare CR -- is not charged, and
+//!   neither is a stripped byte order mark or an empty line, since a record holds neither.
+//!
+//! So a record whose own spelling is `n` bytes passes exactly when `n <= 8388608`, and that
+//! spelling is every on-wire byte between the two terminators around it, separators and quotes
+//! included: a quoted field holding 8388606 bytes is charged 8388608 and admitted, while the same
+//! field one byte longer is refused. Nothing caps the number of records: a run's record count is
+//! checked, but a file of any length is read to its end.
+//!
+//! # The byte order mark
+//!
+//! Exactly one UTF-8 byte order mark is stripped, and only at the very start of the input. A second
+//! one, or one at the start of a later record, is field data like any other byte. While the first
+//! bytes could still be the mark the decoder holds them -- at most two, since the third settles the
+//! question -- and it settles it on the first byte that differs, so a pipe that hands over one byte
+//! at a time streams its records exactly like a file and no held byte is ever added to a queue that
+//! outlives the decision. A prefix of the mark followed by the end of the input is data, and is read
+//! with the offsets it holds.
+
+use crate::caps;
+use crate::decimal;
+use std::fs::File;
+use std::io::{self, ErrorKind, Read};
+use std::string::String;
+use std::vec::Vec;
+
+/// The size of the buffer that input is read through: 8 KiB.
+///
+/// One read fills at most this many bytes, so no read is unbounded. The record cap counts record
+/// bytes rather than chunks: a record of exactly [`crate::caps::MAX_RECORD_BYTES`] bytes is admitted
+/// however many chunks spell it.
+pub const CHUNK: usize = 8192;
+
+/// The three bytes of the UTF-8 byte order mark, `EF BB BF`.
+const BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+
+/// How many bytes the decoder may hold while the byte order mark's question is open.
+///
+/// Two of the mark's three bytes are a prefix that still needs another byte; the third settles the
+/// question. One slot more than that is what a byte arriving before the held ones are decoded
+/// needs, so the array can always take the byte that asks.
+const HELD: usize = 3;
+
+/// A byte source: where the reader's bytes come from.
+pub enum Source {
+    /// Standard input.
+    Stdin(io::Stdin),
+    /// A plain file.
+    File(File),
+    /// A buffer of bytes, read from its start: the same bytes, without a descriptor behind them.
+    Buffer {
+        /// The whole input.
+        bytes: Vec<u8>,
+        /// How many of them have been read.
+        at: usize,
+    },
+}
+
+impl Source {
+    /// Standard input.
+    #[unconfined]
+    pub fn stdin() -> Source {
+        Source::Stdin(io::stdin())
+    }
+
+    /// A buffer of exactly `bytes`, read from its start.
+    pub fn buffer(bytes: Vec<u8>) -> Source {
+        Source::Buffer { bytes: bytes, at: 0 }
+    }
+
+    /// The input that `path` names.
+    ///
+    /// `None` and `-` are standard input; anything else is a plain file, opened here so that a file
+    /// that cannot be read is refused before any record is decoded.
+    #[unconfined]
+    pub fn open(path: Option<&str>) -> Result<Source, io::Error> {
+        match path {
+            None => Ok(Source::stdin()),
+            Some(name) => {
+                if name == "-" {
+                    return Ok(Source::stdin());
+                }
+                match File::open(name) {
+                    Ok(file) => Ok(Source::File(file)),
+                    Err(error) => Err(error),
+                }
+            }
+        }
+    }
+
+    /// Reads up to `buffer.len()` bytes, answering how many: 0 at the end.
+    #[unconfined]
+    fn read(&mut self, buffer: &mut [u8]) -> Result<usize, io::Error> {
+        match self {
+            Source::Stdin(input) => input.read(buffer),
+            Source::File(file) => file.read(buffer),
+            Source::Buffer { bytes, at } => {
+                let left = match bytes.len().checked_sub(*at) {
+                    Some(left) => left,
+                    None => 0,
+                };
+                let count = if left < buffer.len() { left } else { buffer.len() };
+                let mut index = 0;
+                while index < count {
+                    buffer[index] = bytes[*at + index];
+                    index += 1;
+                }
+                *at += count;
+                Ok(count)
+            }
+        }
+    }
+}
+
+/// One record: its fields' bytes in one buffer, and where each field ends in it.
+pub struct Record {
+    /// Every field's bytes, in order, one after another.
+    bytes: Vec<u8>,
+    /// The end of each field: field `i` runs from `ends[i - 1]` (or 0) to `ends[i]`.
+    ends: Vec<usize>,
+}
+
+impl Record {
+    /// A record that holds nothing, with the two buffers it will reuse.
+    pub fn new() -> Record {
+        Record { bytes: Vec::new(), ends: Vec::new() }
+    }
+
+    /// How many fields the record holds.
+    pub fn width(&self) -> usize {
+        self.ends.len()
+    }
+
+    /// The bytes of field `index`, when the record holds that many.
+    pub fn field(&self, index: usize) -> Option<&[u8]> {
+        if index >= self.ends.len() {
+            return None;
+        }
+        let start = if index == 0 { 0 } else { self.ends[index - 1] };
+        let end = self.ends[index];
+        if !caps::span_within(start, end, self.bytes.len()) {
+            return None;
+        }
+        Some(&self.bytes[start..end])
+    }
+
+    /// Forgets the record, keeping both buffers for the next one.
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.ends.clear();
+    }
+
+    /// Appends one byte to the field under construction.
+    fn push_byte(&mut self, byte: u8) {
+        self.bytes.push(byte);
+    }
+
+    /// Ends the field under construction.
+    fn end_field(&mut self) {
+        self.ends.push(self.bytes.len());
+    }
+}
+
+/// What one call of [`Reader::next`] found.
+pub enum Step {
+    /// A record is ready, and [`Reader::record`] answers it. Both buffers are reused by the next
+    /// call, so the record must be used before then.
+    Record,
+    /// The input ended with no further record.
+    End,
+}
+
+/// Why the reader stopped.
+pub enum ReadError {
+    /// A quote stands inside unquoted data.
+    QuoteInUnquoted {
+        /// The logical record the byte stands in, one-based.
+        record: usize,
+        /// The byte's offset in the whole input, zero-based.
+        offset: usize,
+    },
+    /// A byte other than a delimiter or a terminator follows a closing quote.
+    TextAfterQuote {
+        /// The logical record the byte stands in, one-based.
+        record: usize,
+        /// The byte's offset in the whole input, zero-based.
+        offset: usize,
+    },
+    /// The input ended inside a quoted field.
+    UnclosedQuote {
+        /// The logical record the field stands in, one-based.
+        record: usize,
+        /// The offset just past the input's last byte, zero-based.
+        offset: usize,
+    },
+    /// One record held more than [`crate::caps::MAX_RECORD_BYTES`] bytes of spelling.
+    RecordTooLong {
+        /// The logical record, one-based.
+        record: usize,
+    },
+    /// One record held more than [`crate::caps::MAX_FIELDS`] fields.
+    TooManyFields {
+        /// The logical record, one-based.
+        record: usize,
+    },
+    /// A count of the input -- a record number or a byte offset -- left the number type.
+    CountOverflow,
+    /// The decoder held more bytes than its array holds.
+    ///
+    /// The draining below cannot produce it: at most two bytes of a mark prefix wait, and one more
+    /// calls for the decision. It is here so that the array is indexed only where it has room.
+    HeldFull,
+    /// The transport itself failed.
+    Io(io::Error),
+}
+
+impl ReadError {
+    /// The stable sentence for this refusal, without its final newline.
+    ///
+    /// `path` is the input the run read, when it named a file: an input that cannot be read is
+    /// reported with the operating system's own sentence after it. The three grammar refusals name
+    /// the logical record and the byte offset they found the byte at, and the two caps name the
+    /// record they refused.
+    pub fn message(&self, path: Option<&str>) -> Vec<u8> {
+        match self {
+            ReadError::QuoteInUnquoted { record, offset } => {
+                staged(b"a quote inside an unquoted field", *record, *offset)
+            }
+            ReadError::TextAfterQuote { record, offset } => {
+                staged(b"text after a closing quote", *record, *offset)
+            }
+            ReadError::UnclosedQuote { record, offset } => {
+                staged(b"the input ends inside a quoted field", *record, *offset)
+            }
+            ReadError::RecordTooLong { record } => {
+                let mut out = Vec::new();
+                out.extend_from_slice(b"CSV error: record ");
+                decimal::push(&mut out, *record);
+                out.extend_from_slice(b" is longer than 8388608 bytes");
+                out
+            }
+            ReadError::TooManyFields { record } => {
+                let mut out = Vec::new();
+                out.extend_from_slice(b"CSV error: record ");
+                decimal::push(&mut out, *record);
+                out.extend_from_slice(b" holds more than 4096 fields");
+                out
+            }
+            ReadError::CountOverflow => {
+                let mut out = Vec::new();
+                out.extend_from_slice(b"CSV error: a count of the input leaves the number type");
+                out
+            }
+            ReadError::HeldFull => {
+                let mut out = Vec::new();
+                out.extend_from_slice(b"CSV error: the decoder holds more bytes than it can");
+                out
+            }
+            ReadError::Io(error) => {
+                let mut out = Vec::new();
+                match path {
+                    Some(name) => {
+                        out.extend_from_slice(b"Error: Failed to read from file ");
+                        out.extend_from_slice(name.as_bytes());
+                        out.extend_from_slice(b"\n\nCaused by:\n    ");
+                        let text = format!("{}", error);
+                        out.extend_from_slice(text.as_bytes());
+                    }
+                    None => {
+                        out.extend_from_slice(b"Failed to read standard input: ");
+                        let text = format!("{}", error);
+                        out.extend_from_slice(text.as_bytes());
+                    }
+                }
+                out
+            }
+        }
+    }
+}
+
+/// The sentence for one of the three grammar refusals.
+fn staged(reason: &[u8], record: usize, offset: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"CSV error: record ");
+    decimal::push(&mut out, record);
+    out.extend_from_slice(b", byte offset ");
+    decimal::push(&mut out, offset);
+    out.extend_from_slice(b": ");
+    out.extend_from_slice(reason);
+    out
+}
+
+/// The CSV decoder: one byte in, and whether it ended a record.
+pub struct Decoder {
+    /// The byte that separates fields.
+    delimiter: u8,
+    /// The decoder's state, which [`crate::caps`] names.
+    state: u8,
+    /// The record under construction, reused for every record.
+    record: Record,
+    /// The bytes charged to the record under construction.
+    charge: usize,
+    /// Whether a record has begun and has not been emitted.
+    begun: bool,
+    /// How many records have been emitted, so a message can name its record one-based.
+    emitted: usize,
+    /// The bytes held while the byte order mark's question is open, in the input's order.
+    head: [u8; HELD],
+    /// How many of them are held and not yet decoded.
+    head_len: usize,
+    /// Whether the byte order mark's question is settled.
+    ready: bool,
+    /// How many bytes of the input have been decoded or dropped, which is where the next one stands.
+    seen: usize,
+    /// Whether the input's end has been reported.
+    done: bool,
+}
+
+impl Decoder {
+    /// A decoder with `delimiter` separating fields, which has read no byte yet.
+    pub fn new(delimiter: u8) -> Decoder {
+        Decoder {
+            delimiter: delimiter,
+            state: caps::START,
+            record: Record::new(),
+            charge: 0,
+            begun: false,
+            emitted: 0,
+            head: [0u8; HELD],
+            head_len: 0,
+            ready: false,
+            seen: 0,
+            done: false,
+        }
+    }
+
+    /// The record that the last answering step announced.
+    pub fn record(&self) -> &Record {
+        &self.record
+    }
+
+    /// How many records have been emitted.
+    pub fn records(&self) -> usize {
+        self.emitted
+    }
+
+    /// Decodes one byte of the input, answering whether it ended a record.
+    ///
+    /// A byte that could still be part of the byte order mark is held until the question is
+    /// settled, and every other byte is decoded at once, so a record ends as soon as its terminator
+    /// arrived rather than at the end of the input.
+    pub fn step(&mut self, byte: u8) -> Result<bool, ReadError> {
+        if self.head_len >= self.head.len() {
+            return Err(ReadError::HeldFull);
+        }
+        self.head[self.head_len] = byte;
+        self.head_len += 1;
+        self.drain()
+    }
+
+    /// Reports the end of the input, answering whether a record ended there.
+    ///
+    /// Whatever is held is data now -- a prefix of the mark followed by the end of the input is a
+    /// field's bytes -- and a record that has begun ends here, which is a valid end of a record: a
+    /// final closing quote, a final delimiter and a last field without a terminator are all
+    /// admitted. A quoted field that the input ends inside is refused.
+    pub fn end(&mut self) -> Result<bool, ReadError> {
+        self.ready = true;
+        if self.drain()? {
+            return Ok(true);
+        }
+        if self.done {
+            return Ok(false);
+        }
+        self.done = true;
+        if self.state == caps::QUOTED {
+            return Err(ReadError::UnclosedQuote {
+                record: self.record_number()?,
+                offset: self.seen,
+            });
+        }
+        if self.begun {
+            self.end_field()?;
+            return self.emit();
+        }
+        Ok(false)
+    }
+
+    /// Reads the held bytes, in the input's order, until one ends a record or none is left.
+    ///
+    /// While the byte order mark's question is open this decides it: the held bytes that are still
+    /// a prefix of the mark wait for one more, the whole mark is dropped and counted towards the
+    /// offsets, and a byte that differs settles it and leaves what is held to be data.
+    fn drain(&mut self) -> Result<bool, ReadError> {
+        loop {
+            if self.head_len == 0 {
+                return Ok(false);
+            }
+            if !self.ready {
+                let matched = self.prefix_len();
+                if matched == self.head_len {
+                    if self.head_len < BOM.len() {
+                        return Ok(false);
+                    }
+                    // The whole mark: not data, but still counted where the next byte stands.
+                    self.head_len = 0;
+                    self.ready = true;
+                    self.seen = self.grown(self.seen, BOM.len())?;
+                    return Ok(false);
+                }
+                self.ready = true;
+            }
+            let held = self.head[0];
+            self.drop_held();
+            if self.byte(held)? {
+                return Ok(true);
+            }
+        }
+    }
+
+    /// How many held bytes are a prefix of the byte order mark.
+    fn prefix_len(&self) -> usize {
+        let mut at = 0;
+        while at < self.head_len && at < self.head.len() && at < BOM.len() && self.head[at] == BOM[at]
+        {
+            at += 1;
+        }
+        at
+    }
+
+    /// Drops the oldest held byte, moving the ones behind it down.
+    fn drop_held(&mut self) {
+        let mut at = 1;
+        while at < self.head_len {
+            self.head[at - 1] = self.head[at];
+            at += 1;
+        }
+        if self.head_len > 0 {
+            self.head_len -= 1;
+        }
+    }
+
+    /// Decodes one consumed byte, answering whether it ended a record.
+    ///
+    /// A byte that the pending CR replays is read again here, from the state just reached, so it is
+    /// never dropped: the replay leads to the start of a record, which replays nothing, so this runs
+    /// those two steps rather than looping.
+    fn byte(&mut self, byte: u8) -> Result<bool, ReadError> {
+        let mut current = byte;
+        loop {
+            let before = self.state;
+            let action = caps::decoder_action(before, current, self.delimiter);
+            let after = caps::decoder_state(before, current, self.delimiter);
+            if action == caps::REPLAY {
+                self.state = after;
+                continue;
+            }
+            let offset = self.seen;
+            self.seen = self.grown(self.seen, 1)?;
+            self.state = after;
+            if action == caps::NONE || action == caps::SKIP_LINE {
+                // A CR that begins a record, and an empty physical line: no record holds this byte.
+                return Ok(false);
+            }
+            if action == caps::ERROR_QUOTE {
+                return Err(ReadError::QuoteInUnquoted {
+                    record: self.record_number()?,
+                    offset: offset,
+                });
+            }
+            if action == caps::ERROR_TEXT {
+                return Err(ReadError::TextAfterQuote {
+                    record: self.record_number()?,
+                    offset: offset,
+                });
+            }
+            if before == caps::START {
+                // The first byte of a record: the buffers that held the last one are reused.
+                self.record.clear();
+                self.charge = 0;
+                self.begun = true;
+            }
+            if action == caps::END_RECORD || action == caps::END_RECORD_CR {
+                // The terminator is framing rather than spelling, so it is not charged.
+                self.end_field()?;
+                return self.emit();
+            }
+            self.charge_byte()?;
+            if action == caps::APPEND {
+                self.record.push_byte(current);
+            } else if action == caps::QUOTE_DOUBLE {
+                // The second of a doubled quote: the field holds one quote.
+                self.record.push_byte(b'"');
+            } else if action == caps::SEPARATE {
+                self.end_field()?;
+                if !caps::admits_field(self.record.width()) {
+                    // The separator already implies one field more than the record may hold, so
+                    // the record is refused here rather than at the terminator that follows.
+                    return Err(ReadError::TooManyFields { record: self.record_number()? });
+                }
+            }
+            // A quote that opens or closes a field adds no byte of its own: the one that opens it is
+            // charged, and a doubled one is the quote pushed above.
+            return Ok(false);
+        }
+    }
+
+    /// Announces the record under construction, and forgets that it had begun.
+    fn emit(&mut self) -> Result<bool, ReadError> {
+        self.emitted = self.grown(self.emitted, 1)?;
+        self.begun = false;
+        Ok(true)
+    }
+
+    /// The logical record the decoder stands in, one-based.
+    fn record_number(&self) -> Result<usize, ReadError> {
+        self.grown(self.emitted, 1)
+    }
+
+    /// `value` after `add` more, refusing a count that leaves the number type.
+    fn grown(&self, value: usize, add: usize) -> Result<usize, ReadError> {
+        match caps::grew_by(value, add) {
+            Some(total) => Ok(total),
+            None => Err(ReadError::CountOverflow),
+        }
+    }
+
+    /// Charges one byte of the record's spelling to the record under construction.
+    fn charge_byte(&mut self) -> Result<(), ReadError> {
+        if !caps::admits_byte(self.charge) {
+            return Err(ReadError::RecordTooLong { record: self.record_number()? });
+        }
+        self.charge = caps::byte_grew(self.charge);
+        Ok(())
+    }
+
+    /// Ends the field under construction, refusing a record past the field cap.
+    fn end_field(&mut self) -> Result<(), ReadError> {
+        if !caps::admits_field(self.record.width()) {
+            return Err(ReadError::TooManyFields { record: self.record_number()? });
+        }
+        self.record.end_field();
+        Ok(())
+    }
+}
+
+/// The bounded reader: a transport, a chunk, and the decoder the chunk is handed to.
+pub struct Reader {
+    /// Where the bytes come from.
+    source: Source,
+    /// The decoder every byte is handed to.
+    decoder: Decoder,
+    /// The chunk the input is read through.
+    buffer: [u8; CHUNK],
+    /// The index in `buffer` of the next byte to decode.
+    at: usize,
+    /// How many bytes of `buffer` hold input.
+    filled: usize,
+}
+
+impl Reader {
+    /// A reader of `source`, with `delimiter` separating fields.
+    pub fn new(source: Source, delimiter: u8) -> Reader {
+        Reader {
+            source: source,
+            decoder: Decoder::new(delimiter),
+            buffer: [0u8; CHUNK],
+            at: 0,
+            filled: 0,
+        }
+    }
+
+    /// The record that [`Step::Record`] announced.
+    pub fn record(&self) -> &Record {
+        self.decoder.record()
+    }
+
+    /// The next record of the input.
+    ///
+    /// A record is returned as soon as its terminator has been read, so a run streams its output
+    /// before the input ends.
+    #[unconfined]
+    pub fn next(&mut self) -> Result<Step, ReadError> {
+        loop {
+            if self.at >= self.filled {
+                if !self.fill()? {
+                    if self.decoder.end()? {
+                        return Ok(Step::Record);
+                    }
+                    return Ok(Step::End);
+                }
+            }
+            let byte = self.buffer[self.at];
+            self.at += 1;
+            if self.decoder.step(byte)? {
+                return Ok(Step::Record);
+            }
+        }
+    }
+
+    /// Fills the buffer with the next chunk, answering whether the input goes on.
+    ///
+    /// A read that a signal interrupts is tried again, and any other failure is the transport's.
+    #[unconfined]
+    fn fill(&mut self) -> Result<bool, ReadError> {
+        if self.at < self.filled {
+            return Ok(true);
+        }
+        self.at = 0;
+        self.filled = 0;
+        loop {
+            match self.source.read(&mut self.buffer) {
+                Ok(0) => return Ok(false),
+                Ok(count) => {
+                    self.filled = count;
+                    return Ok(true);
+                }
+                Err(error) => {
+                    if error.kind() == ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(ReadError::Io(error));
+                }
+            }
+        }
+    }
+}
+
+/// One record's fields as text, for a test: the fields joined by `separator`.
+pub fn joined(record: &Record, separator: &str) -> String {
+    let mut out = String::new();
+    let mut at = 0;
+    while at < record.width() {
+        if at > 0 {
+            out.push_str(separator);
+        }
+        match record.field(at) {
+            Some(bytes) => match std::str::from_utf8(bytes) {
+                Ok(text) => out.push_str(text),
+                Err(_) => out.push_str("<bytes>"),
+            },
+            None => {}
+        }
+        at += 1;
+    }
+    out
+}

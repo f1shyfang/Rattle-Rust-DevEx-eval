@@ -1,0 +1,79 @@
+-- The definitions that the contracts of `caps` use.
+--
+-- The caps live here, with the checked counters and the byte-record model. The decoder's model is
+-- in `specs/Csv.antt` and the selection's and the slice's arithmetic in `specs/Selection.antt`;
+-- this file re-exports what a contract names, so a clause writes `specs.step` or `specs.member`.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, ◌&&◌
+from std.List use List
+
+pub mod Csv
+pub mod Selection
+
+pub from Rattle.qsv.specs.Csv use
+    act, append, doubled, end_record, end_record_cr, escaped, error_quote, error_text, is_cr,
+    is_lf, is_quote, is_sep, needs_quote, none, quoted_body, quote_close, quote_double,
+    quote_open, read_from, replay, separate, skip_line, step, unescaped
+pub from Rattle.qsv.specs.Selection use
+    grew_by, half_open, member, ordered, span_count, span_within, stop_of, within, within_one_based
+
+-- The caps, as the numbers the contracts compare against.
+
+-- The most bytes of one input record: 8 MiB. The terminator is not counted.
+abbrev pub max_record_bytes : ℕ
+max_record_bytes = 8388608
+
+-- The most fields one input record may hold.
+abbrev pub max_fields : ℕ
+max_fields = 4096
+
+-- The longest accepted selection text: 16 KiB.
+abbrev pub max_selector_bytes : ℕ
+max_selector_bytes = 16384
+
+-- The most column entries one selection may project to.
+abbrev pub max_projected : ℕ
+max_projected = 4096
+
+-- The most bytes one rendered record may hold, quoting, separators and the LF included: 32 MiB.
+abbrev pub max_render_record : ℕ
+max_render_record = 33554432
+
+-- The largest entry index a span may end at: one below the largest number, so `last + 1` cannot
+-- leave it.
+abbrev pub max_index : ℕ
+max_index = 18446744073709551615
+
+-- The lower and higher of two endpoints.
+abbrev pub lower : ℕ → ℕ → ℕ
+lower x y = cond (ltb x y) x y
+
+abbrev pub higher : ℕ → ℕ → ℕ
+higher x y = cond (ltb x y) y x
+
+-- Whether a record that already holds this many bytes may hold one more.
+abbrev pub admits_byte : ℕ → Bool
+admits_byte len = ltb len max_record_bytes
+
+-- Whether a record that already holds this many fields may hold one more.
+abbrev pub admits_field : ℕ → Bool
+admits_field count = ltb count max_fields
+
+-- Whether a selection that already holds this many entries may hold one more.
+abbrev pub admits_entry : ℕ → Bool
+admits_entry made = ltb made max_projected
+
+-- ---- The byte record
+
+-- One record: its fields in order, each field's own bytes, and the input bytes that spelled it.
+-- An admitted record holds at least one field and at most `max_fields`, and the raw spelling that
+-- the reader charges -- every byte of the fields, quoting included, and not the terminator -- is
+-- inside the record cap. A field may be empty, and its bytes may hold a CR, an LF or a NUL.
+abbrev pub IsRecord : (fields : List (List ℕ)) (raw : List ℕ) → Type 0
+IsRecord fields raw =
+    1 ≤ length fields
+    × length fields ≤ max_fields
+    × length raw ≤ max_record_bytes

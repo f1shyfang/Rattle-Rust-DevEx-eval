@@ -1,0 +1,30 @@
+-- The goal of `src/files.rt` that its tactic leaves: the contract of `Terminated::as_linux`, whose
+-- `is_string` comes from the bridge in `specs/Files/Strings.antt`.
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from RattleGenerated.Prelude use ThisTarget
+
+mod proofs ⦃this_target : ThisTarget⦄ where
+pub mod Gzip
+pub mod Manifest
+pub mod Tar
+from Prim.Native.Nat use ℕ, ◌≤◌
+from Rattle.ouch.crate.needs use files-impl-Terminated-as_linux-returns-goal
+from Rattle.ouch.specs.Files.Strings use is_string_if_terminated
+from Rattle.std.specs.System.CStrings use is_terminated
+from native.List use length, length-append
+from std.Bool use true
+from std.Path use ◌≡◌
+
+-- `as_bytes_with_nul` gives the CString's own bytes, and its invariant says that they end at their
+-- only zero; the check before it gives the bound, which is `len.result < 4096` and one more byte for
+-- the zero that `as_bytes` names.
+pub files-impl-Terminated-as_linux-returns {𝓁} : files-impl-Terminated-as_linux-returns-goal {𝓁}
+files-impl-Terminated-as_linux-returns known =
+    let ended : is_terminated known.args.self.now.bytes ≡ true =
+        known.as_bytes_with_nul.ensures.is_terminated in
+    let short : length known.args.self.now.bytes ≤ 4096 =
+        grind only (known.as_bytes.ensures.value, known.len.ensures.value,
+            known.if-len-ge4096.is, length-append) in
+    rw known.as_bytes_with_nul.ensures.same
+        (is_string_if_terminated known.args.self.now.bytes ended short)

@@ -1,0 +1,66 @@
+-- What a member's framing proves: the header, the stream and the trailer add up to the bound that a
+-- caller allocates, the stream's own bound sits inside it, the trailer starts right after the stream
+-- the decoder reports consuming, and the header's CRC16 fits its two bytes.
+--
+-- The last one is the fact behind one budget rule: `FHCRC`'s two bytes are optional-field bytes, so a
+-- header that is otherwise exactly at the 64 KiB bound has no room for them.
+--
+-- The composition of the codec's own contract is `stream_fits_a_member`: `Deflated` is what
+-- `Rattle.common.specs.Claims` states of the verified deflate, `src/codec.rt` states it as
+-- `deflate`'s `ensures`, and `src/gzip.rt` sizes its buffer by `frame_bound`, so the two numbers
+-- agree by construction.
+
+from Prim.Native.Nat use zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.common.specs.Claims use Deflated, deflate_bound
+from Rattle.ouch.specs.Gzip use
+    crc32, crc_sum, frame_bound, framing, header_bytes, header_crc, member_length, trailer_bytes
+from native.Bits use bit_xor_self
+from native.List use length
+from native.Nat use mod-lt, zero-lt-suc
+from std.List use List, []
+from std.Path use refl, ◌≡◌
+
+-- `frame_bound n` is `deflate_bound n + 18`, so the stream's own bound sits below it.
+pub frame_bound_dominates : (n : ℕ) → deflate_bound n ≤ frame_bound n
+frame_bound_dominates n = omega
+
+-- The framing is eighteen bytes: the ten header bytes and the eight trailer bytes.
+pub framing_is_eighteen : framing ≡ 18
+framing_is_eighteen = omega
+
+-- A member whose stream took `s` bytes is the header, the stream and the trailer, in that order, so
+-- the trailer starts exactly where the decoder says its stream stopped.
+pub trailer_follows_the_stream :
+    (stream_bytes payload : ℕ) →
+    member_length stream_bytes payload ≡ header_bytes + stream_bytes + trailer_bytes
+trailer_follows_the_stream stream_bytes payload = omega
+
+-- A stream that stays inside the deflate bound leaves a member inside the member bound: this is the
+-- composition of the codec's own contract with the framing's arithmetic.
+pub member_fits_its_bound :
+    (payload stream_bytes : ℕ) →
+    stream_bytes ≤ deflate_bound payload →
+    member_length stream_bytes payload ≤ frame_bound payload
+member_fits_its_bound payload stream_bytes short = omega
+
+-- What a caller actually has: `Deflated` is the deflate implementation's contract, which says that
+-- the stream it writes is at most `deflate_bound (length content)` bytes. A buffer of the member's
+-- bound therefore holds such a stream and the framing around it.
+pub stream_fits_a_member :
+    (content out : List ℕ) (written : ℕ) →
+    Deflated content out written →
+    written + framing ≤ frame_bound (length content)
+stream_fits_a_member content out written deflated = omega deflated.1
+
+-- A header's CRC16 is the low sixteen bits of a CRC32, so it fits the field's two bytes.
+pub header_crc_fits : (crc : ℕ) → header_crc crc < 65536
+header_crc_fits crc = mod-lt crc (zero-lt-suc 65535)
+
+-- The running sum over no bytes is the sum it started from, which is the definition read once.
+pub crc_sum-empty : (sum : ℕ) → crc_sum [] sum ≡ sum
+crc_sum-empty sum = refl
+
+-- The CRC32 of nothing is zero: the started sum complemented is `0xffffffff ^ 0xffffffff`. That is
+-- the trailer of an empty member, and the value `src/crc32.rt` answers for no bytes.
+pub crc32-empty : crc32 [] ≡ 0
+crc32-empty = bit_xor_self 4294967295

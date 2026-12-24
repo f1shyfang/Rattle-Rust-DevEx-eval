@@ -1,0 +1,8 @@
+-- What this crate's contracts say: the facts that `src/` and `proofs/` share.
+pub mod Files
+
+pub mod Gzip
+
+pub mod Manifest
+
+pub mod Tar

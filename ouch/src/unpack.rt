@@ -1,0 +1,363 @@
+#![dialect(Rust)]
+
+//! Listing an archive, and unpacking it.
+//!
+//! Both start at [`checked`], which reads the whole archive with [`tar::parse`] and then builds the
+//! [`Manifest`] of every path in it, so a listing is checked exactly as strictly as an extraction: a
+//! duplicate header, a file where a path needs a directory, and an archive that implies more paths
+//! than `limits.entries` are refused by either command. Nothing is described by a header that did
+//! not pass every check.
+//!
+//! # Listing
+//!
+//! [`list`] writes the archive's explicit headers in the order that it holds them, one path a line,
+//! and a directory with the trailing slash that its header name had. A directory that a path only
+//! implies is not listed: no header names it.
+//!
+//! # Unpacking
+//!
+//! [`extract`] turns the headers into a [`Manifest`], which is where an implied directory is
+//! materialized and where a duplicate or a file/directory conflict is refused. Then:
+//!
+//! 1. The destination has to be a new name under a parent that is there. The parent is opened once,
+//!    and is the anchor for both the staging directory and the one rename that publishes it. A
+//!    destination that is there is refused with the kernel's own `EEXIST` and status 1, which is
+//!    what the publish's `RENAME_NOREPLACE` answers when the check and the rename race; nothing is
+//!    published and the destination keeps its own bytes either way.
+//! 2. One exclusive `0700` staging directory is made inside it. Every entry is made relative to
+//!    that open descriptor, with `O_NOFOLLOW` at every step and `O_EXCL` for a file, so no entry of
+//!    the archive can name a path outside the staging directory.
+//! 3. The staging directory is renamed onto the destination with `RENAME_NOREPLACE`, which either
+//!    lands whole or changes nothing.
+//!
+//! A failure before that rename removes the entries this call made, in reverse order, through the
+//! same descriptors, then removes the staging directory. Nothing else is removed, so a destination
+//! that was there before the command is still there after it. Metadata is not restored: a file
+//! lands `0600` before `umask` and a directory `0700`, and no time, owner or mode in a header is
+//! applied. There is no crash durability.
+
+use crate::errors::{Data, Failure, Usage};
+use crate::files;
+use crate::gzip;
+use crate::limits::Limits;
+use crate::manifest::{self, Manifest};
+use crate::paths::{self, Format};
+use crate::stage;
+use crate::tar::{self, KIND_DIRECTORY, KIND_FILE};
+use std::io;
+use std::io::Write;
+use std::vec::Vec;
+
+/// What listing writes before the first path, unless it is quiet.
+const ARCHIVE_START: &[u8] = b"Archive: \"";
+
+/// What listing writes after the archive's name.
+const ARCHIVE_END: &[u8] = b"\"\n";
+
+/// The components of a canonical path.
+fn components_of(path: &[u8]) -> Vec<Vec<u8>> {
+    let mut components: Vec<Vec<u8>> = Vec::new();
+    if path.len() == 0 {
+        return components;
+    }
+    let mut from = 0;
+    let mut at = 0;
+    while at <= path.len() {
+        if at == path.len() || path[at] == b'/' {
+            components.push(path[from..at].to_vec());
+            from = at + 1;
+        }
+        at += 1;
+    }
+    components
+}
+
+/// The archive that `bytes` holds, and the manifest of every path in it.
+///
+/// This is the one place that a command reads a whole archive, so a listing and an extraction are
+/// checked by the same calls: the headers by [`tar::parse`], and the paths by [`Manifest::add`],
+/// which materializes every implied directory, refuses a duplicate header, refuses one path as both
+/// a file and a directory, and counts every node against `limits.entries`. Gzip composition decodes
+/// its stream and then answers this same call, so the checks are not repeated per format.
+pub fn checked(bytes: &[u8], limits: &Limits) -> Result<(tar::Archive, Manifest), Failure> {
+    let archive = tar::parse(bytes, limits)?;
+    let mut manifest = Manifest::new(*limits);
+    let mut index = 0;
+    while index < archive.entries.len() {
+        let entry = &archive.entries[index];
+        manifest.add(entry.path.as_slice(), entry.kind, index)?;
+        index += 1;
+    }
+    Ok((archive, manifest))
+}
+
+/// The bytes that listing `path` writes: the archive's name unless it is quiet, then one path a
+/// line, with a directory's trailing slash.
+///
+/// A directory that a path only implies is not here: no header names it, so listing does not show
+/// it, and the order is the order that the headers come in. Every check that an extraction makes is
+/// made here first, which is [`checked`].
+pub fn listing(bytes: &[u8], path: &[u8], quiet: bool, limits: &Limits) -> Result<Vec<u8>, Failure> {
+    let (archive, _manifest) = checked(bytes, limits)?;
+    let mut out: Vec<u8> = Vec::new();
+    if !quiet {
+        out.extend_from_slice(ARCHIVE_START);
+        out.extend_from_slice(path);
+        out.extend_from_slice(ARCHIVE_END);
+    }
+    let mut at = 0;
+    while at < archive.entries.len() {
+        let entry = &archive.entries[at];
+        out.extend_from_slice(&entry.path);
+        if entry.kind == KIND_DIRECTORY {
+            out.push(b'/');
+        }
+        out.push(b'\n');
+        at += 1;
+    }
+    Ok(out)
+}
+
+/// Writes the whole archive's listing, and answers nothing.
+///
+/// The listing is built in one buffer and written once, so a partial write cannot split a line. Only
+/// a tar-bearing archive has anything to list: a tar, or a member over one. A `.gz` that holds one
+/// file has no headers to show, so `list` refuses it rather than inventing a name for it -- and that
+/// refusal is about the archive's data, not about the command line, so it is status 1, which is the
+/// status the oracle answers for the same archive.
+#[unconfined]
+pub fn list(path: &[u8], quiet: bool, limits: &Limits) -> Result<(), Failure> {
+    let Some(format) = paths::format_of(path) else {
+        return Err(Failure::Usage(Usage::NotTar));
+    };
+    if !format.is_tar_bearing() {
+        return Err(Failure::Data(Data::NotAListing));
+    }
+    let raw = paths::read_file(path, limits)?;
+    let bytes = tar_of(&raw, format, limits)?;
+    let out = listing(&bytes, path, quiet, limits)?;
+    match std::io::write_all(1, &out) {
+        Ok(()) => Ok(()),
+        Err(error) => Err(Failure::Io(error)),
+    }
+}
+
+/// The most bytes that a decoded member may hold, for the format that its suffix names.
+///
+/// A tar is bounded by `limits.archive`, which is the bound that [`tar::parse`] reads it with, and
+/// one file is bounded by `limits.entry`, which is the bound that one entry's payload has; a
+/// narrower of the two wins, so a caller that narrows either limit narrows this buffer too. The
+/// buffer is the caller's own number and never the member's trailer: a header that claims to hold
+/// more than this is refused, not believed.
+fn decoded_cap(format: Format, limits: &Limits) -> usize {
+    match format {
+        Format::Gzipped => {
+            if limits.entry < limits.archive {
+                limits.entry
+            } else {
+                limits.archive
+            }
+        }
+        _ => limits.archive,
+    }
+}
+
+/// The tar that `bytes` holds: the bytes themselves, or the one member that they are.
+///
+/// This is what a compressed archive stands on: one member decoded into a buffer that the limits
+/// sized, and then the same bytes that a `.tar` would have held. A test compares the two directly,
+/// which is the claim that composing costs the tar once and not twice.
+pub fn tar_of(bytes: &[u8], format: Format, limits: &Limits) -> Result<Vec<u8>, Failure> {
+    if !format.is_gzipped() {
+        return Ok(bytes.to_vec());
+    }
+    let mut out: Vec<u8> = vec![0u8; decoded_cap(format, limits)];
+    let decoded = gzip::decode(bytes, &mut out)?;
+    out.truncate(decoded);
+    Ok(out)
+}
+
+/// Makes every node of the manifest inside the open staging directory.
+///
+/// A node's index goes into `created` as soon as its name is made, so a failure after that point
+/// still removes it. A directory that a header implies is already a node, so it is made once, even
+/// when a later header names it.
+#[unconfined]
+fn materialize(
+    staging: u32,
+    manifest: &Manifest,
+    entries: &[tar::Entry],
+    bytes: &[u8],
+    created: &mut Vec<usize>,
+) -> Result<(), Failure> {
+    let mut index = 0;
+    while index < manifest.len() {
+        let node = manifest.node(index);
+        let parents = components_of(manifest::parent(&node.path));
+        let held = paths::walk(staging, &parents)?;
+        let parent = match &held {
+            Some(directory) => files::descriptor_of(directory),
+            None => staging,
+        };
+        let name = manifest::leaf(&node.path);
+        if node.kind == KIND_DIRECTORY {
+            files::make_dir_named(parent, name)?;
+            created.push(index);
+        } else {
+            let mut file = files::create_file_named(parent, name)?;
+            created.push(index);
+            let entry = &entries[node.tag];
+            let end = entry.payload + entry.size;
+            file.write_all(&bytes[entry.payload..end])?;
+            let status = files::status_of_file(files::descriptor_of(&file))?;
+            if status.size != entry.size {
+                return Err(Failure::Data(Data::Incomplete));
+            }
+        }
+        index += 1;
+    }
+    Ok(())
+}
+
+/// Removes the nodes that `created` names, in reverse order.
+///
+/// Each name is removed through the staging descriptor and its own parents, so nothing outside the
+/// staging directory can be named. A name that is already gone is not an error.
+#[unconfined]
+fn undo(staging: u32, manifest: &Manifest, created: &[usize]) {
+    let mut at = created.len();
+    while at > 0 {
+        at -= 1;
+        let node = manifest.node(created[at]);
+        let parents = components_of(manifest::parent(&node.path));
+        let held = match paths::walk(staging, &parents) {
+            Ok(it) => it,
+            Err(_) => continue,
+        };
+        let parent = match &held {
+            Some(directory) => files::descriptor_of(directory),
+            None => staging,
+        };
+        let name = manifest::leaf(&node.path);
+        if node.kind == KIND_DIRECTORY {
+            let _ = files::remove_dir_name(parent, name);
+        } else {
+            let _ = files::remove_file_name(parent, name);
+        }
+    }
+}
+
+/// Runs the `decompress` command for the archive that `path` names: `destination` is the new
+/// directory that it lands in.
+///
+/// The suffix picks what is read: a tar as it stands, a member over a tar, or one member over one
+/// file. A member is decoded into a buffer that this crate sized from the limits before it read the
+/// member at all, and the decoded bytes then take the one path that every entry takes, so the
+/// member's own header cannot name a destination and its trailer cannot size the output.
+///
+/// A `.gz` member's file is named from the archive operand -- `thing.gz` holds `thing` -- and never
+/// from the header's `FNAME`, which is a claim about a name the caller did not ask for. That name is
+/// the one that lands, so it goes through the extraction's own policy before anything is staged:
+/// [`paths::member_name_of`] refuses a name this subset would not make, and a refused name makes no
+/// output and leaves no staging directory.
+#[unconfined]
+pub fn decompress(path: &[u8], destination: &[u8], limits: &Limits) -> Result<(), Failure> {
+    let Some(format) = paths::format_of(path) else {
+        return Err(Failure::Usage(Usage::NotTar));
+    };
+    let raw = paths::read_file(path, limits)?;
+    match format {
+        Format::Tar => extract(&raw, destination, limits),
+        Format::TarGzipped => {
+            let bytes = tar_of(&raw, format, limits)?;
+            extract(&bytes, destination, limits)
+        }
+        Format::Gzipped => {
+            let mut out: Vec<u8> = vec![0u8; decoded_cap(format, limits)];
+            let decoded = gzip::decode(&raw, &mut out)?;
+            let name = paths::member_name_of(path, limits)?;
+            extract_member(&out[..decoded], &name, destination, limits)
+        }
+    }
+}
+
+/// Runs the `decompress` command over a tar's bytes: `destination` is the new directory it lands in.
+#[unconfined]
+pub fn extract(bytes: &[u8], destination: &[u8], limits: &Limits) -> Result<(), Failure> {
+    let (parsed, manifest) = checked(bytes, limits)?;
+    spread(parsed.entries.as_slice(), &manifest, bytes, destination)
+}
+
+/// Runs the same command over one file's bytes, as if a one-header tar held them.
+///
+/// The name is the one that the archive operand gave, and it goes through the same path policy, the
+/// same one-node manifest and the same staging directory as every entry of every archive, so a
+/// member's file is made, checked and published by the same calls and nothing new can name a path
+/// outside the destination.
+#[unconfined]
+pub fn extract_member(
+    bytes: &[u8],
+    name: &[u8],
+    destination: &[u8],
+    limits: &Limits,
+) -> Result<(), Failure> {
+    if bytes.len() > limits.entry {
+        return Err(Failure::Data(Data::EntryTooLarge));
+    }
+    let mut manifest = Manifest::new(*limits);
+    manifest.add(name, KIND_FILE, 0)?;
+    let entries = [tar::Entry {
+        path: name.to_vec(),
+        kind: KIND_FILE,
+        size: bytes.len(),
+        payload: 0,
+    }];
+    spread(&entries, &manifest, bytes, destination)
+}
+
+/// Makes every node of `manifest` inside one staging directory, and renames it onto `destination`.
+///
+/// `entries` is where each file's payload is inside `bytes`, indexed by the node's tag; a one-entry
+/// manifest over a `.gz` member passes its own single entry and the decoded bytes.
+#[unconfined]
+fn spread(
+    entries: &[tar::Entry],
+    manifest: &Manifest,
+    bytes: &[u8],
+    destination: &[u8],
+) -> Result<(), Failure> {
+
+    let (parent, leaf) = paths::resolve_parent(destination)?;
+    let number = files::descriptor_of(&parent);
+    // A destination that is there is the kernel's own `EEXIST`, which is what the one rename below
+    // would answer too: the status is the same 1 whether the name is there now or appears between
+    // this check and that rename, and neither publishes anything.
+    match files::status_at_named(number, &leaf) {
+        Ok(_) => return Err(Failure::Io(io::Error::from_raw_os_error(files::EEXIST))),
+        Err(error) => {
+            if !files::refused_with(&error, files::ENOENT) {
+                return Err(Failure::Io(error));
+            }
+        }
+    }
+
+    let (staging, directory) = stage::create_dir(number, &leaf)?;
+    let staging_number = files::descriptor_of(&directory);
+    let mut created: Vec<usize> = Vec::new();
+    match materialize(staging_number, manifest, entries, bytes, &mut created) {
+        Ok(()) => {}
+        Err(failure) => {
+            undo(staging_number, manifest, &created);
+            let _ = files::remove_dir_name(number, &staging);
+            return Err(failure);
+        }
+    }
+    match files::rename_no_replace_named(number, &staging, &leaf) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            undo(staging_number, manifest, &created);
+            let _ = files::remove_dir_name(number, &staging);
+            Err(Failure::Io(error))
+        }
+    }
+}

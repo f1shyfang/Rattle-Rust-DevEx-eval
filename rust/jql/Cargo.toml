@@ -1,0 +1,11 @@
+[package]
+name = "jql"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Bounded JQL rewrite - JSON core, query engine and CLI"
+
+# Std-only, dependency-free by design: the pinned toolchain and its standard
+# library are the entire build surface. Any dependency added here also breaks
+# the pinned --locked --offline invocation documented in README.md.
+[dependencies]

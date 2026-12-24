@@ -1,0 +1,789 @@
+#![dialect(Rattle)]
+
+//! The parser: a pattern in the supported subset becomes a flat tree of nodes.
+//!
+//! The tree is flat on purpose: a node is a small `Copy` record, and children live in one shared
+//! `Vec<usize>` of node indices, so nothing recursive has to be dropped and the parser needs no
+//! boxed syntax tree.
+//!
+//! The subset: ordered alternation and concatenation, empty branches allowed; UTF-8 scalars;
+//! escaped punctuation `[ ] ( ) { } . * + ? ^ $ | - \` and `\n`, `\r`, `\t`; `.`, `^` and `$`;
+//! positive ASCII classes and ranges; capturing, noncapturing, `(?<name>...)` and `(?P<name>...)`
+//! groups; and one greedy `?`, `*` or `+` on a body that consumes and is not nullable. A `+` of
+//! such a body is itself consuming and not nullable, so `(a+)+` and `(a+)?` are in the subset,
+//! while a `*`, `?` or empty branch is nullable and a repeat of one is refused.
+//!
+//! Everything else is refused, and the refusal says which of two things it is: a malformed pattern,
+//! reported where the mistake is, or a form this build does not support. Nothing is reinterpreted:
+//! a counted repetition is not read as literal braces, and a lazy quantifier is not read as greedy.
+
+use crate::regex::program::{
+    back, mul, step, sum, PKind, Problem, MAX_CLASSES, MAX_DEPTH, MAX_GROUPS, MAX_PATTERN,
+};
+
+/// What a node of the tree is.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+#[total]
+pub enum Kind {
+    /// Matches the empty string.
+    Empty,
+    /// Consumes one byte: `a` is the byte.
+    Byte,
+    /// Consumes one byte of a class: `a` is the class index.
+    Class,
+    /// Consumes one UTF-8 scalar, except `LF` unless dotall.
+    Any,
+    /// Matches at the start of a text or a line: `^`.
+    Start,
+    /// Matches at the end of a text or a line: `$`.
+    End,
+    /// A concatenation: `kids[a .. a + b]`.
+    Cat,
+    /// An ordered alternation: `kids[a .. a + b]`.
+    Alt,
+    /// A capturing group: `a` is its number, `b` the node inside.
+    Group,
+    /// A repetition: `a` says which, `b` is the body.
+    Repeat,
+    /// A literal byte string: `bytes[a .. a + b]`, which is one scalar's encoding.
+    Run,
+}
+
+/// Which repetition a node is: all three are greedy, and one only.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+#[total]
+pub enum Quant {
+    /// `?`
+    Maybe,
+    /// `*`
+    Star,
+    /// `+`
+    Plus,
+}
+
+/// The node can match without consuming a byte.
+pub const FLAG_NULLABLE: u8 = 1;
+
+/// The node contains a byte predicate or `.`.
+pub const FLAG_CONSUMING: u8 = 2;
+
+/// One node of the tree.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct Node {
+    pub kind: Kind,
+    pub flags: u8,
+    pub a: usize,
+    pub b: usize,
+}
+
+/// The tree a parse produces, and the state a parse keeps while it builds one.
+#[derive(Drop)]
+pub struct Tree {
+    pub root: usize,
+    pub nodes: Vec<Node>,
+    pub kids: Vec<usize>,
+    pub bytes: Vec<u8>,
+    pub classes: Vec<u32>,
+    pub names: Vec<u8>,
+    pub groups: usize,
+    pub pos: usize,
+}
+
+/// A problem, from the span it points at and what it is.
+#[total]
+pub fn problem(start: usize, end: usize, kind: PKind) -> Problem {
+    Problem { start, end, kind }
+}
+
+/// The byte at an offset, when the pattern has one.
+#[total]
+fn byte_at(pattern: &[u8], at: usize) -> Option<u8> {
+    pattern.get(at).copied()
+}
+
+/// Appends a node, and gives its index.
+#[total]
+fn push_node(tree: &mut Tree, kind: Kind, flags: u8, a: usize, b: usize) -> usize {
+    let at = tree.nodes.len();
+    tree.nodes.push(Node { kind, flags, a, b });
+    at
+}
+
+/// The flags of a node, when the tree has it.
+#[total]
+pub fn flags_of(tree: &Tree, at: usize) -> u8 {
+    match tree.nodes.get(at) {
+        Some(node) => node.flags,
+        None => 0,
+    }
+}
+
+/// Adds a class to the table, all bits clear, and gives its index.
+#[total]
+fn new_class(tree: &mut Tree) -> Option<usize> {
+    let index = tree.classes.len() / 4;
+    if index >= MAX_CLASSES {
+        return None;
+    }
+    let mut k: usize = 0;
+    while k < 4 {
+        tree.classes.push(0);
+        k += 1;
+    }
+    Some(index)
+}
+
+/// Sets one ASCII byte's bit in a class.
+#[total]
+fn class_add(tree: &mut Tree, index: usize, byte: u8) {
+    if byte >= 128 {
+        return;
+    }
+    let bit = byte as usize;
+    let at = sum(mul(index, 4), bit / 32);
+    let mask = 1u32 << (bit % 32);
+    if at < tree.classes.len() {
+        tree.classes[at] = tree.classes[at] | mask;
+    }
+}
+
+/// Sets a range's bits in a class, one byte at a time.
+#[total]
+fn class_range(tree: &mut Tree, index: usize, lo: u8, hi: u8) {
+    let mut at = lo as usize;
+    let end = hi as usize;
+    let mut fuel: usize = 128;
+    'range: while at <= end {
+        if fuel == 0 {
+            return;
+        }
+        fuel -= 1;
+        let byte = at as u8;
+        class_add(tree, index, byte);
+        at += 1;
+    }
+}
+
+/// Whether a group already has this name.
+#[total]
+fn name_taken(tree: &Tree, name: &[u8]) -> bool {
+    let names = tree.names.as_slice();
+    let mut at: usize = 0;
+    let mut fuel = names.len();
+    while at < names.len() {
+        if fuel == 0 {
+            return false;
+        }
+        fuel -= 1;
+        let Some(&len) = names.get(at) else {
+            return false;
+        };
+        let len = len as usize;
+        let from = step(at);
+        let to = sum(from, len);
+        if let Some(existing) = names.get(from..to) {
+            if existing == name {
+                return true;
+            }
+        }
+        at = sum(to, 1);
+    }
+    false
+}
+
+/// The node that stands for `kids[start .. start + count]`: the child itself when there is one,
+/// and a concatenation otherwise.
+#[total]
+fn connection(tree: &mut Tree, start: usize, count: usize) -> usize {
+    if count == 1 {
+        return match tree.kids.get(start) {
+            Some(&only) => only,
+            None => push_node(tree, Kind::Empty, FLAG_NULLABLE, 0, 0),
+        };
+    }
+    if count == 0 {
+        return push_node(tree, Kind::Empty, FLAG_NULLABLE, 0, 0);
+    }
+    let mut flags = FLAG_NULLABLE;
+    let mut k: usize = 0;
+    while k < count {
+        let Some(&kid) = tree.kids.get(sum(start, k)) else {
+            break;
+        };
+        let child = flags_of(tree, kid);
+        if (child & FLAG_NULLABLE) == 0 {
+            flags = flags & !FLAG_NULLABLE;
+        }
+        if (child & FLAG_CONSUMING) != 0 {
+            flags = flags | FLAG_CONSUMING;
+        }
+        k += 1;
+    }
+    push_node(tree, Kind::Cat, flags, start, count)
+}
+
+/// Appends one scalar's bytes, and gives the node that stands for them: a single byte, or the run
+/// of them, which the emitter writes out as consecutive byte instructions.
+#[total]
+fn literal_nodes(tree: &mut Tree, bytes: &[u8]) -> usize {
+    let start = tree.bytes.len();
+    tree.bytes.extend_from_slice(bytes);
+    let count = back(tree.bytes.len(), start);
+    if count == 1 {
+        let byte = match tree.bytes.get(start) {
+            Some(&byte) => byte as usize,
+            None => 0,
+        };
+        return push_node(tree, Kind::Byte, FLAG_CONSUMING, byte, 0);
+    }
+    push_node(tree, Kind::Run, FLAG_CONSUMING, start, count)
+}
+
+/// The length in bytes of the scalar at an offset, which is one byte for anything that is not a
+/// UTF-8 lead byte.
+#[total]
+pub fn scalar_length(pattern: &[u8], at: usize) -> usize {
+    let Some(&first) = pattern.get(at) else {
+        return 1;
+    };
+    if first < 0xC0 {
+        return 1;
+    }
+    let need = if first < 0xE0 {
+        2
+    } else if first < 0xF0 {
+        3
+    } else if first < 0xF8 {
+        4
+    } else {
+        1
+    };
+    let mut k: usize = 1;
+    while k < need {
+        match pattern.get(sum(at, k)) {
+            Some(&byte) if byte >= 0x80 && byte < 0xC0 => {}
+            _ => return 1,
+        }
+        k += 1;
+    }
+    need
+}
+
+/// The offset of the `}` that closes a brace at `from`, when there is one.
+#[total]
+fn closing_brace(pattern: &[u8], from: usize) -> Option<usize> {
+    let mut at = from;
+    let mut fuel = MAX_PATTERN;
+    while at < pattern.len() {
+        if fuel == 0 {
+            return None;
+        }
+        fuel -= 1;
+        let Some(&byte) = pattern.get(at) else {
+            return None;
+        };
+        if byte == b'}' {
+            return Some(at);
+        }
+        at += 1;
+    }
+    None
+}
+
+/// Whether a byte may start a capture group's name.
+#[total]
+fn name_start(byte: u8) -> bool {
+    byte == b'_' || (byte >= b'a' && byte <= b'z') || (byte >= b'A' && byte <= b'Z')
+}
+
+/// Whether a byte may continue a capture group's name.
+#[total]
+fn name_rest(byte: u8) -> bool {
+    name_start(byte) || (byte >= b'0' && byte <= b'9')
+}
+
+/// Whether a byte is one of the punctuation marks `\` may escape.
+#[total]
+fn punctuation(byte: u8) -> bool {
+    byte == b'[' || byte == b']' || byte == b'(' || byte == b')' || byte == b'{' || byte == b'}'
+        || byte == b'.' || byte == b'*' || byte == b'+' || byte == b'?' || byte == b'^'
+        || byte == b'$' || byte == b'|' || byte == b'-' || byte == b'\\'
+}
+
+/// Whether an escape needs something this build does not have: a shorthand class, a word boundary,
+/// a property, a hexadecimal or Unicode escape, or an absolute anchor.
+#[total]
+fn unsupported_escape(byte: u8) -> bool {
+    byte == b'd' || byte == b'D' || byte == b's' || byte == b'S' || byte == b'w' || byte == b'W'
+        || byte == b'b' || byte == b'B' || byte == b'A' || byte == b'z' || byte == b'x'
+        || byte == b'u' || byte == b'p' || byte == b'P' || byte == b'a' || byte == b'f'
+        || byte == b'v'
+}
+
+/// What an escape stands for, if this build runs it: the byte it means.
+#[total]
+fn escaped(pattern: &[u8], at: usize) -> Result<u8, Problem> {
+    let Some(&byte) = pattern.get(at) else {
+        return Err(problem(back(at, 1), at, PKind::EscapeEnd));
+    };
+    if punctuation(byte) {
+        return Ok(byte);
+    }
+    if byte == b'n' {
+        return Ok(b'\n');
+    }
+    if byte == b'r' {
+        return Ok(b'\r');
+    }
+    if byte == b't' {
+        return Ok(b'\t');
+    }
+    Err(problem(back(at, 1), step(at), PKind::EscapeUnknown))
+}
+
+/// Reads one member of a character class: the byte it stands for, and the span it came from.
+#[total]
+fn class_item(pattern: &[u8], at: usize) -> Result<(u8, usize, usize), Problem> {
+    let Some(&byte) = pattern.get(at) else {
+        return Err(problem(at, at, PKind::UnclosedClass));
+    };
+    if byte == b'\\' {
+        let after = step(at);
+        let Some(&next) = pattern.get(after) else {
+            return Err(problem(at, after, PKind::EscapeEnd));
+        };
+        if next >= b'0' && next <= b'9' {
+            return Err(problem(at, step(after), PKind::Backreference));
+        }
+        if unsupported_escape(next) {
+            return Err(problem(at, step(after), PKind::EscapeUnsupported));
+        }
+        let value = escaped(pattern, after)?;
+        return Ok((value, at, step(after)));
+    }
+    if byte == b'[' {
+        return Err(problem(at, step(at), PKind::ClassUnsupported));
+    }
+    if byte == b'&' || byte == b'~' || byte == b'-' {
+        if let Some(&next) = pattern.get(step(at)) {
+            if next == byte {
+                return Err(problem(at, step(step(at)), PKind::ClassUnsupported));
+            }
+        }
+    }
+    if byte >= 128 {
+        return Err(problem(at, step(at), PKind::ClassUnsupported));
+    }
+    Ok((byte, at, step(at)))
+}
+
+/// Parses a character class at `[`, and gives the class node.
+#[total]
+fn class_atom(pattern: &[u8], tree: &mut Tree) -> Result<usize, Problem> {
+    let open = tree.pos;
+    tree.pos = step(tree.pos);
+    if byte_at(pattern, tree.pos) == Some(b'^') {
+        return Err(problem(open, step(tree.pos), PKind::ClassUnsupported));
+    }
+    let Some(index) = new_class(tree) else {
+        return Err(problem(open, step(open), PKind::ClassUnsupported));
+    };
+    let mut first = true;
+    let mut fuel = MAX_PATTERN;
+    // A class whose first member is a literal `]` reports its span up to where the scan stopped,
+    // which is how the pinned engine points at `[]`.
+    let mut bracket_first = false;
+    'items: loop {
+        if fuel == 0 {
+            return Err(problem(open, step(open), PKind::UnclosedClass));
+        }
+        fuel -= 1;
+        let Some(byte) = byte_at(pattern, tree.pos) else {
+            if bracket_first {
+                return Err(problem(open, tree.pos, PKind::UnclosedClass));
+            }
+            return Err(problem(open, step(open), PKind::UnclosedClass));
+        };
+        if byte == b']' && !first {
+            tree.pos = step(tree.pos);
+            break;
+        }
+        let (value, from, to) = class_item(pattern, tree.pos)?;
+        if first && value == b']' {
+            bracket_first = true;
+        }
+        tree.pos = to;
+        first = false;
+        // A hyphen between two members is a range, unless it is the last one.
+        if byte_at(pattern, tree.pos) == Some(b'-') {
+            let after = step(tree.pos);
+            match byte_at(pattern, after) {
+                Some(next) if next != b']' => {
+                    tree.pos = after;
+                    let (high, _, high_to) = class_item(pattern, tree.pos)?;
+                    tree.pos = high_to;
+                    if value > high {
+                        return Err(problem(from, high_to, PKind::ClassRange));
+                    }
+                    class_range(tree, index, value, high);
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        class_add(tree, index, value);
+    }
+    Ok(push_node(tree, Kind::Class, FLAG_CONSUMING, index, 0))
+}
+
+/// Parses a group at `(`, and gives the node that stands for it.
+#[total]
+fn group_atom(
+    pattern: &[u8],
+    tree: &mut Tree,
+    fuel: usize,
+    depth: usize,
+) -> Result<usize, Problem> {
+    let open = tree.pos;
+    if fuel == 0 {
+        return Err(problem(open, step(open), PKind::TooDeep));
+    }
+    tree.pos = step(tree.pos);
+    let mut number: usize = 0;
+    let mut name_start_at: usize = 0;
+    let mut name_end_at: usize = 0;
+    let mut named = false;
+    if byte_at(pattern, tree.pos) == Some(b'?') {
+        let mark = tree.pos;
+        tree.pos = step(tree.pos);
+        let Some(kind) = byte_at(pattern, tree.pos) else {
+            return Err(problem(open, step(open), PKind::UnclosedGroup));
+        };
+        if kind == b':' {
+            tree.pos = step(tree.pos);
+        } else if kind == b'<' {
+            tree.pos = step(tree.pos);
+            if let Some(next) = byte_at(pattern, tree.pos) {
+                if next == b'=' || next == b'!' {
+                    return Err(problem(open, step(tree.pos), PKind::Lookaround));
+                }
+            }
+            named = true;
+            name_start_at = tree.pos;
+        } else if kind == b'P' {
+            if byte_at(pattern, step(tree.pos)) != Some(b'<') {
+                return Err(problem(open, step(step(tree.pos)), PKind::InlineUnsupported));
+            }
+            tree.pos = step(step(tree.pos));
+            named = true;
+            name_start_at = tree.pos;
+        } else if kind == b'=' || kind == b'!' {
+            return Err(problem(open, step(tree.pos), PKind::Lookaround));
+        } else {
+            return Err(problem(open, step(tree.pos), PKind::InlineUnsupported));
+        }
+        let _ = mark;
+    } else {
+        if tree.groups >= MAX_GROUPS {
+            return Err(problem(open, step(open), PKind::TooManyGroups));
+        }
+        tree.groups += 1;
+        number = tree.groups;
+    }
+    if named {
+        let from = tree.pos;
+        let mut at = tree.pos;
+        let mut fuel_left = MAX_PATTERN;
+        'letters: loop {
+            let Some(&byte) = pattern.get(at) else {
+                return Err(problem(at, step(at), PKind::NameUnclosed));
+            };
+            if byte == b'>' {
+                break;
+            }
+            if fuel_left == 0 {
+                return Err(problem(at, step(at), PKind::NameUnclosed));
+            }
+            fuel_left -= 1;
+            if at == from {
+                if !name_start(byte) {
+                    return Err(problem(at, step(at), PKind::NameChar));
+                }
+            } else if !name_rest(byte) {
+                return Err(problem(at, step(at), PKind::NameChar));
+            }
+            at += 1;
+        }
+        if at == from {
+            return Err(problem(at, step(at), PKind::NameEmpty));
+        }
+        name_end_at = at;
+        tree.pos = step(at);
+        let Some(name) = pattern.get(name_start_at..name_end_at) else {
+            return Err(problem(name_start_at, name_end_at, PKind::NameInvalid));
+        };
+        if name.len() > 255 {
+            return Err(problem(name_start_at, name_end_at, PKind::NameInvalid));
+        }
+        if name_taken(tree, name) {
+            return Err(problem(name_start_at, name_end_at, PKind::NameDuplicate));
+        }
+        if tree.groups >= MAX_GROUPS {
+            return Err(problem(open, step(open), PKind::TooManyGroups));
+        }
+        tree.groups += 1;
+        number = tree.groups;
+        tree.names.push(name.len() as u8);
+        tree.names.extend_from_slice(name);
+        tree.names.push(number as u8);
+    }
+    let child = parse_alternation(pattern, tree, fuel - 1, step(depth))?;
+    if byte_at(pattern, tree.pos) != Some(b')') {
+        return Err(problem(open, step(open), PKind::UnclosedGroup));
+    }
+    tree.pos = step(tree.pos);
+    if number == 0 {
+        return Ok(child);
+    }
+    Ok(push_node(
+        tree,
+        Kind::Group,
+        flags_of(tree, child),
+        number,
+        child,
+    ))
+}
+
+/// Parses one alternation: sequences of terms, joined by `|`. A group recurses into this, so this
+/// one function is the whole nesting.
+#[total]
+fn parse_alternation(
+    pattern: &[u8],
+    tree: &mut Tree,
+    fuel: usize,
+    depth: usize,
+) -> Result<usize, Problem> {
+    let here = tree.pos;
+    if fuel == 0 {
+        return Err(problem(here, step(here), PKind::TooDeep));
+    }
+    if depth > MAX_DEPTH {
+        return Err(problem(here, step(here), PKind::TooDeep));
+    }
+    let mut branches: Vec<usize> = Vec::new();
+    // One round for each branch, and there is one more branch than there are `|` bytes: a pattern
+    // of the largest size has fuel for every branch it can hold. The guards stay as bounds, so a
+    // parse that runs away from the pattern's length still stops.
+    let mut rounds = sum(MAX_PATTERN, 1);
+    'branches: loop {
+        if rounds == 0 {
+            return Err(problem(here, step(here), PKind::TooLong));
+        }
+        rounds -= 1;
+        // The terms of this sequence, kept apart from the tree's own list of children so that a
+        // group's subtree, which is built while a term is parsed, cannot be mistaken for one.
+        let mut sequence: Vec<usize> = Vec::new();
+        // One sequence: terms until `|`, `)` or the end.
+        let mut terms = sum(MAX_PATTERN, 1);
+        'terms: loop {
+            if terms == 0 {
+                return Err(problem(here, step(here), PKind::TooLong));
+            }
+            terms -= 1;
+            let Some(byte) = byte_at(pattern, tree.pos) else {
+                break;
+            };
+            if byte == b'|' {
+                break;
+            }
+            if byte == b')' {
+                if depth > 0 {
+                    break;
+                }
+                return Err(problem(tree.pos, step(tree.pos), PKind::UnopenedGroup));
+            }
+            let mut atom: usize = 0;
+            if byte == b'(' {
+                atom = group_atom(pattern, tree, fuel - 1, depth)?;
+            } else if byte == b'[' {
+                atom = class_atom(pattern, tree)?;
+            } else if byte == b'.' {
+                tree.pos = step(tree.pos);
+                atom = push_node(tree, Kind::Any, FLAG_CONSUMING, 0, 0);
+            } else if byte == b'^' {
+                tree.pos = step(tree.pos);
+                atom = push_node(tree, Kind::Start, FLAG_NULLABLE, 0, 0);
+            } else if byte == b'$' {
+                tree.pos = step(tree.pos);
+                atom = push_node(tree, Kind::End, FLAG_NULLABLE, 0, 0);
+            } else if byte == b'\\' {
+                let after = step(tree.pos);
+                let Some(&next) = pattern.get(after) else {
+                    return Err(problem(tree.pos, after, PKind::EscapeEnd));
+                };
+                if next >= b'0' && next <= b'9' {
+                    return Err(problem(tree.pos, step(after), PKind::Backreference));
+                }
+                if unsupported_escape(next) {
+                    return Err(problem(tree.pos, step(after), PKind::EscapeUnsupported));
+                }
+                let value = escaped(pattern, after)?;
+                tree.pos = step(after);
+                atom = push_node(tree, Kind::Byte, FLAG_CONSUMING, value as usize, 0);
+            } else if byte == b'{' {
+                return Err(problem(tree.pos, step(tree.pos), PKind::RepeatMissing));
+            } else if byte == b'*' || byte == b'+' || byte == b'?' {
+                return Err(problem(tree.pos, step(tree.pos), PKind::RepeatMissing));
+            } else {
+                let len = scalar_length(pattern, tree.pos);
+                let end = sum(tree.pos, len);
+                let Some(bytes) = pattern.get(tree.pos..end) else {
+                    return Err(problem(tree.pos, tree.pos, PKind::TooLong));
+                };
+                tree.pos = end;
+                atom = literal_nodes(tree, bytes);
+            }
+            // One greedy quantifier, and only on a body that consumes and cannot match nothing.
+            // A counted repetition is a form this build does not run, and it is refused where it
+            // starts, before the quantifier below has a chance to read it as anything else.
+            if byte_at(pattern, tree.pos) == Some(b'{') {
+                let open = tree.pos;
+                let after = step(open);
+                match byte_at(pattern, after) {
+                    Some(next) if next >= b'0' && next <= b'9' => {
+                        let Some(close) = closing_brace(pattern, open) else {
+                            return Err(problem(open, pattern.len(), PKind::CountedUnclosed));
+                        };
+                        return Err(problem(open, step(close), PKind::CountedUnsupported));
+                    }
+                    Some(_) => return Err(problem(after, step(after), PKind::CountedDecimal)),
+                    None => return Err(problem(open, pattern.len(), PKind::CountedUnclosed)),
+                }
+            }
+            let mut node = atom;
+            let mut node_flags = flags_of(tree, atom);
+            let quantifier = byte_at(pattern, tree.pos);
+            if quantifier == Some(b'?') || quantifier == Some(b'*') || quantifier == Some(b'+') {
+                if (node_flags & FLAG_CONSUMING) == 0 || (node_flags & FLAG_NULLABLE) != 0 {
+                    return Err(problem(tree.pos, step(tree.pos), PKind::RepeatUnsupported));
+                }
+                let at = tree.pos;
+                tree.pos = step(tree.pos);
+                if byte_at(pattern, tree.pos) == Some(b'?') {
+                    return Err(problem(at, step(tree.pos), PKind::LazyUnsupported));
+                }
+                if byte_at(pattern, tree.pos) == Some(b'*') || byte_at(pattern, tree.pos) == Some(b'+')
+                {
+                    return Err(problem(tree.pos, step(tree.pos), PKind::RepeatUnsupported));
+                }
+                let kind = if quantifier == Some(b'?') {
+                    Quant::Maybe
+                } else if quantifier == Some(b'*') {
+                    Quant::Star
+                } else {
+                    Quant::Plus
+                };
+                // `+` takes at least one round of a body that consumes, so the repeat consumes and
+                // cannot match nothing; `?` and `*` take no round at all, so they can. This is what
+                // a repeat of a repeat reads: `(a+)+` and `(a+)?` are run, while `(a*)+` and
+                // `(a?)?` are refused, because their body really can match nothing.
+                if kind == Quant::Plus {
+                    node_flags = node_flags & FLAG_CONSUMING;
+                } else {
+                    node_flags = node_flags | FLAG_NULLABLE;
+                }
+                node = push_node(tree, Kind::Repeat, node_flags, quant_code(kind), atom);
+            }
+            sequence.push(node);
+        }
+        let first = tree.kids.len();
+        let mut k: usize = 0;
+        while k < sequence.len() {
+            let Some(&term) = sequence.get(k) else {
+                break;
+            };
+            tree.kids.push(term);
+            k += 1;
+        }
+        let count = back(tree.kids.len(), first);
+        let branch = connection(tree, first, count);
+        branches.push(branch);
+        if byte_at(pattern, tree.pos) != Some(b'|') {
+            break;
+        }
+        tree.pos = step(tree.pos);
+    }
+    let count = branches.len();
+    if count == 1 {
+        return match branches.get(0) {
+            Some(&only) => Ok(only),
+            None => Ok(push_node(tree, Kind::Empty, FLAG_NULLABLE, 0, 0)),
+        };
+    }
+    let start = tree.kids.len();
+    let mut flags: u8 = 0;
+    let mut k: usize = 0;
+    while k < count {
+        let Some(&branch) = branches.get(k) else {
+            break;
+        };
+        tree.kids.push(branch);
+        let child = flags_of(tree, branch);
+        if (child & FLAG_NULLABLE) != 0 {
+            flags = flags | FLAG_NULLABLE;
+        }
+        if (child & FLAG_CONSUMING) != 0 {
+            flags = flags | FLAG_CONSUMING;
+        }
+        k += 1;
+    }
+    Ok(push_node(tree, Kind::Alt, flags, start, count))
+}
+
+/// The number that stands for a quantifier in a node's `a`.
+#[total]
+pub fn quant_code(kind: Quant) -> usize {
+    if kind == Quant::Maybe {
+        return 0;
+    }
+    if kind == Quant::Star {
+        return 1;
+    }
+    2
+}
+
+/// The quantifier a node's `a` stands for.
+#[total]
+pub fn quant_at(node: &Node) -> Quant {
+    if node.a == 0 {
+        return Quant::Maybe;
+    }
+    if node.a == 1 {
+        return Quant::Star;
+    }
+    Quant::Plus
+}
+
+/// Parses a whole pattern into its tree.
+#[total]
+pub fn parse(pattern: &[u8]) -> Result<Tree, Problem> {
+    if pattern.len() > MAX_PATTERN {
+        return Err(problem(0, 0, PKind::TooLong));
+    }
+    let mut tree = Tree {
+        root: 0,
+        nodes: Vec::new(),
+        kids: Vec::new(),
+        bytes: Vec::new(),
+        classes: Vec::new(),
+        names: Vec::new(),
+        groups: 0,
+        pos: 0,
+    };
+    let root = parse_alternation(pattern, &mut tree, MAX_PATTERN, 0)?;
+    if tree.pos < pattern.len() {
+        return Err(problem(tree.pos, step(tree.pos), PKind::UnopenedGroup));
+    }
+    tree.root = root;
+    Ok(tree)
+}

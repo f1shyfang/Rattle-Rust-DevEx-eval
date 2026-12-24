@@ -1,0 +1,244 @@
+//! The bounds, and the checked arithmetic that the reader, the query reader, the selector and the
+//! renderer share.
+//!
+//! Each helper states one fact in its contract, and the modules that call it rely on that fact
+//! rather than on an unchecked step of their own:
+//!
+//! - the reader stops at the end of its text and charges one node at a time (`next_of`,
+//!   `kept_nodes`), and refuses a level past the depth cap (`admits_depth`);
+//! - the reader asks which byte may follow a value that does not end itself (`follows_scalar`), and
+//!   the codec which code point a UTF-16 surrogate pair names (`joined`);
+//! - the query reader spends its step budget (`steps_fit`, `spent`);
+//! - the selector checks an index against a length (`within`), takes the low and high ends of a
+//!   range in order (`span_low`, `span_high`), counts the span (`span_size`), names the element
+//!   that a step of it takes (`span_down`, `span_up`), and charges the ids it materializes
+//!   (`selection_fits`, `selected`);
+//! - the renderer asks whether the bytes it is about to append still fit (`fits`), which is its
+//!   budget.
+//!
+//! `bazel build //:jql` proves every one of these contracts, and the calls that use them. The
+//! module is plain Rattle, so its functions are total: none of them can panic, and the contracts
+//! say what each returns.
+//!
+//! `specs/Lib.antt` holds the definitions the contracts name, and `proofs/Lib.antt` the default
+//! tactic that closes every goal they leave.
+
+/// The most nodes one whole input may create.
+///
+/// A subtree costs one node each time the input spells it, and a node that a duplicate key
+/// collapses away, or that a later document drops, still counts.
+pub const MAX_NODES: usize = 250000;
+
+/// The deepest nesting one document may have. The root value stands at depth 1.
+pub const MAX_DEPTH: usize = 64;
+
+/// The most bytes one rendered output may hold, counting the newline that ends a whole output or a
+/// streamed line.
+pub const MAX_RENDER_BYTES: usize = 33554432;
+
+/// The largest accepted query, in bytes: 16 KiB.
+pub const MAX_QUERY_BYTES: usize = 16384;
+
+/// The largest accepted number of steps and indices in one query: 1024.
+pub const MAX_QUERY_STEPS: usize = 1024;
+
+/// The most ids one query may create: 1 048 576.
+pub const MAX_SELECTED: usize = 1048576;
+
+/// The position after `at` in a text of `len` bytes, when the cursor stands on one.
+///
+/// The reader's cursor takes its next position from this rather than adding one itself, so the
+/// fact that a taken byte advances by exactly one and stays inside the text is the contract below,
+/// proved once.
+#[total]
+pub fn next_of(at: usize, len: usize) -> Option<usize>
+    ensures {
+        (next : ℕ) → result ≡ Some next → next ≡ at + 1 × next ≤ len
+    }
+{
+    if at < len { Some(at + 1) } else { None }
+}
+
+/// Whether a document that already holds `parsed` nodes may hold one more.
+#[total]
+pub fn admits_node(parsed: usize) -> bool
+    ensures { result ≡ ltb parsed specs.max_nodes }
+{
+    parsed < MAX_NODES
+}
+
+/// The node total after one more node is kept, which the caller has admitted.
+#[total]
+pub fn kept_nodes(parsed: usize) -> usize
+    requires { parsed < specs.max_nodes }
+    ensures { result ≡ parsed + 1 × result ≤ specs.max_nodes }
+{
+    parsed + 1
+}
+
+/// Whether a value may stand at `depth`, where the root value stands at depth 1.
+#[total]
+pub fn admits_depth(depth: usize) -> bool
+    ensures { result ≡ leb depth specs.max_depth }
+{
+    depth <= MAX_DEPTH
+}
+
+/// Whether `index` names an entry of a sequence that holds `count` of them.
+///
+/// The selector asks this before it reads an element, so the read itself is inside the sequence.
+#[total]
+pub fn within(index: usize, count: usize) -> bool
+    ensures { result ≡ ltb index count }
+{
+    index < count
+}
+
+/// Whether a step that moves the scan forward did so.
+#[total]
+pub fn positive(before: usize, after: usize) -> bool
+    ensures { result ≡ ltb before after }
+{
+    before < after
+}
+
+/// Whether `byte` may follow a value that does not end itself.
+///
+/// A string, an object and an array end at their own closing byte; a number, `true`, `false` and
+/// `null` do not, so one of those ends only at the end of the text, at JSON whitespace, or beside a
+/// byte that shows where the next value starts. This is that set, and the reader asks it rather than
+/// spelling the set itself.
+#[total]
+pub fn follows_scalar(byte: u8) -> bool
+    ensures { result ≡ specs.follows_scalar byte }
+{
+    byte == b' ' || byte == b'\n' || byte == b'\t' || byte == b'\r'
+        || byte == b'"' || byte == b'[' || byte == b']' || byte == b'{' || byte == b'}'
+        || byte == b',' || byte == b':'
+}
+
+/// The code point that a high surrogate and the low one after it name.
+///
+/// A unit outside its half of the surrogate range names no code point, so it answers `None`. For a
+/// pair that is in range the contract gives the exact formula, and that the answer is a Unicode
+/// scalar value, which is what the codec then hands to `char::from_u32`.
+#[total]
+pub fn joined(high: u32, low: u32) -> Option<u32>
+    ensures {
+        (point : ℕ) → result ≡ Some point →
+            (point ≡ specs.joined high low) × (0x10000 ≤ point) × (point ≤ 0x10FFFF)
+    }
+{
+    if high < 0xD800 || high > 0xDBFF || low < 0xDC00 || low > 0xDFFF {
+        return None;
+    }
+    Some(0x10000 + (high - 0xD800) * 1024 + (low - 0xDC00))
+}
+
+/// Whether `used` with `count` more stays inside the query's step budget.
+#[total]
+pub fn steps_fit(used: usize, count: usize) -> bool
+    ensures { result ≡ leb (used + count) specs.max_query_steps }
+{
+    match used.checked_add(count) {
+        Some(total) => total <= MAX_QUERY_STEPS,
+        None => false,
+    }
+}
+
+/// The step budget after `count` more steps, which the caller has admitted.
+#[total]
+pub fn spent(used: usize, count: usize) -> usize
+    requires { used + count ≤ specs.max_query_steps }
+    ensures { result ≡ used + count }
+{
+    used + count
+}
+
+/// Whether `made` with `count` more ids stays inside the selector's budget.
+#[total]
+pub fn selection_fits(made: usize, count: usize) -> bool
+    ensures { result ≡ leb (made + count) specs.max_selected }
+{
+    match made.checked_add(count) {
+        Some(total) => total <= MAX_SELECTED,
+        None => false,
+    }
+}
+
+/// The selector's created-id total after `count` more, which the caller has admitted.
+#[total]
+pub fn selected(made: usize, count: usize) -> usize
+    requires { made + count ≤ specs.max_selected }
+    ensures { result ≡ made + count }
+{
+    made + count
+}
+
+/// Whether `need` more bytes still fit a renderer that holds `held` of its `limit`.
+#[total]
+pub fn fits(held: usize, need: usize, limit: usize) -> bool
+    ensures { result ≡ leb (held + need) limit }
+{
+    match held.checked_add(need) {
+        Some(total) => total <= limit,
+        None => false,
+    }
+}
+
+/// The lower of a range's two checked endpoints.
+#[total]
+pub fn span_low(first: usize, last: usize) -> usize
+    ensures { result ≡ specs.lower first last }
+{
+    if first < last { first } else { last }
+}
+
+/// The higher of a range's two checked endpoints.
+#[total]
+pub fn span_high(first: usize, last: usize) -> usize
+    ensures { result ≡ specs.higher first last }
+{
+    if first < last { last } else { first }
+}
+
+/// How many entries an inclusive span of `first` through `last` holds.
+///
+/// The caller has already put both endpoints inside a sequence, and no sequence here is longer than
+/// [`specs.max_index`], so `last < specs.max_index`: the subtraction and the one that follows it
+/// stay inside the number type, and the size is at least one and at most the same bound. The
+/// contract states the size and that bound, so the selector relies on them rather than on its own
+/// arithmetic.
+#[total]
+pub fn span_size(first: usize, last: usize) -> usize
+    requires { first ≤ last × last < specs.max_index }
+    ensures { 1 ≤ result × result ≡ last - first + 1 × result ≤ specs.max_index }
+{
+    last - first + 1
+}
+
+/// The entry that the `taken`th step of a reversed span from `low` through `high` names.
+///
+/// A range whose start is past its end is read from `high` down, so step zero is `high` and the
+/// last step, at `high - low`, is `low`. The contract states that order, the value of every step and
+/// both bounds, so a caller can read the entry without checking the index itself.
+#[total]
+pub fn span_down(low: usize, high: usize, taken: usize) -> usize
+    requires { low ≤ high × taken ≤ high - low }
+    ensures { low ≤ result × result ≤ high × result ≡ high - taken }
+{
+    high - taken
+}
+
+/// The entry that the `taken`th step of a natural span from `low` through `high` names.
+///
+/// A range whose start is at or before its end is read from `low` up, so step zero is `low` and the
+/// last step, at `high - low`, is `high`. The contract states that order, the value of every step
+/// and both bounds, as [`span_down`] does for the reversed one.
+#[total]
+pub fn span_up(low: usize, high: usize, taken: usize) -> usize
+    requires { low ≤ high × taken ≤ high - low }
+    ensures { low ≤ result × result ≤ high × result ≡ low + taken }
+{
+    low + taken
+}

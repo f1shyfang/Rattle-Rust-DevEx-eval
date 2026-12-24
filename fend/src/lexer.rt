@@ -1,0 +1,264 @@
+#![dialect(Rust)]
+
+//! ASCII tokens for the calculator's expression grammar, each with a byte span of the source.
+//!
+//! The lexer is deliberately small and total-by-construction: every loop advances `index`, so the
+//! work is at most one pass over the source. Three hard caps bound everything downstream:
+//!
+//! * a source of at most [`MAX_SOURCE`] bytes, which is 16 KiB;
+//! * at most [`MAX_TOKENS`] tokens;
+//! * ASCII only, so a span is a plain byte range and no character decoding is needed.
+//!
+//! The grammar admits decimal literals from `parse.rt`, identifiers (unit names), the infix operators
+//! `+ - * / ^ **`, parentheses, and the conversion words `to`, `as` and `in`. `**` is recognised
+//! before `*`, so the longest operator wins. Keywords are recognised only as a whole identifier.
+//! `1kg` is therefore two tokens, `1` and `kg`, and so is `1 kg`: whether a unit is attached or
+//! spaced is a parser question, not a lexer one.
+//!
+//! This module runs in the Rust dialect, where an out-of-range index or an overflow aborts rather
+//! than asking for a proof. The parser still checks every index it takes, and the source cap keeps
+//! a span inside `u32`.
+
+use crate::parse;
+
+/// The largest accepted source, in bytes: 16 KiB.
+pub const MAX_SOURCE: usize = 16 * 1024;
+
+/// The largest accepted number of tokens.
+pub const MAX_TOKENS: usize = 1024;
+
+/// A half-open byte range in the source: `start` is included and `end` is not.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct Span {
+    pub start: u32,
+    pub end: u32,
+}
+
+impl Span {
+    /// The span of `text` between two offsets, which have to be ordered and in range.
+    pub fn new(start: usize, end: usize) -> Span {
+        Span { start: start as u32, end: end as u32 }
+    }
+
+    /// How many bytes the span covers.
+    pub fn width(self) -> u32 {
+        self.end - self.start
+    }
+}
+
+/// The kind of a token. A keyword is its own kind, so the parser never compares text twice.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum TokenKind {
+    Number,
+    Ident,
+    Plus,
+    Minus,
+    Star,
+    StarStar,
+    Slash,
+    Caret,
+    LParen,
+    RParen,
+    To,
+    As,
+    In,
+}
+
+/// One token: what it is and where it came from.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct Token {
+    pub kind: TokenKind,
+    pub span: Span,
+}
+
+/// What the lexer refuses, with the span that made it refuse.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum LexError {
+    /// The source is longer than [`MAX_SOURCE`].
+    SourceTooLong,
+    /// The source has more than [`MAX_TOKENS`] tokens.
+    TooManyTokens,
+    /// A byte outside ASCII, which this grammar does not decode.
+    NonAscii,
+    /// An ASCII byte that starts no token here.
+    UnexpectedByte,
+    /// A number with no digit after its point or its exponent mark.
+    BadNumber,
+}
+
+/// An error and the source span to blame.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct LexFailure {
+    pub error: LexError,
+    pub span: Span,
+}
+
+/// Whether a byte is an ASCII decimal digit.
+fn is_digit(byte: u8) -> bool {
+    byte >= b'0' && byte <= b'9'
+}
+
+/// Whether a byte may begin an identifier. `%` is the one ASCII unit symbol that is not a letter.
+fn is_ident_start(byte: u8) -> bool {
+    (byte >= b'a' && byte <= b'z')
+        || (byte >= b'A' && byte <= b'Z')
+        || byte == b'_'
+        || byte == b'%'
+}
+
+/// Whether a byte may continue an identifier.
+fn is_ident_continue(byte: u8) -> bool {
+    is_ident_start(byte) || is_digit(byte)
+}
+
+/// Whether a byte is whitespace that separates tokens.
+fn is_space(byte: u8) -> bool {
+    byte == b' ' || byte == b'\t' || byte == b'\n' || byte == b'\r' || byte == 0x0b || byte == 0x0c
+}
+
+/// Whether `source[start..end]` is exactly `word`.
+fn is_word(source: &[u8], start: usize, end: usize, word: &[u8]) -> bool {
+    if end - start != word.len() {
+        return false;
+    }
+    let mut index = 0usize;
+    while index < word.len() {
+        if source[start + index] != word[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+/// Scans a decimal literal and answers the offset after it.
+///
+/// It accepts what `parse.rt` accepts without a leading sign: digits with an optional point among
+/// them, followed by an optional `e` or `E`, an optional sign and at least one digit. The caller has
+/// already seen a digit, or a point that a digit follows. A point or exponent mark with no digit
+/// after it is [`LexError::BadNumber`].
+fn scan_number(source: &[u8], start: usize) -> Result<usize, Span> {
+    let len = source.len();
+    let mut index = start;
+    while index < len && is_digit(source[index]) {
+        index += 1;
+    }
+    if index < len && source[index] == b'.' {
+        index += 1;
+        let after_point = index;
+        while index < len && is_digit(source[index]) {
+            index += 1;
+        }
+        if index == after_point {
+            return Err(Span::new(start, index));
+        }
+    }
+    if index < len && (source[index] == b'e' || source[index] == b'E') {
+        index += 1;
+        if index < len && (source[index] == b'+' || source[index] == b'-') {
+            index += 1;
+        }
+        let after_sign = index;
+        while index < len && is_digit(source[index]) {
+            index += 1;
+        }
+        if index == after_sign {
+            return Err(Span::new(start, index));
+        }
+    }
+    Ok(index)
+}
+
+/// Turns a source into tokens, or answers the first thing that it cannot read.
+pub fn lex(source: &[u8]) -> Result<Vec<Token>, LexFailure> {
+    if source.len() > MAX_SOURCE {
+        return Err(LexFailure { error: LexError::SourceTooLong, span: Span::new(0, 0) });
+    }
+    let len = source.len();
+    let mut tokens = Vec::new();
+    let mut index = 0usize;
+    while index < len {
+        let byte = source[index];
+        if is_space(byte) {
+            index += 1;
+            continue;
+        }
+        if tokens.len() >= MAX_TOKENS {
+            return Err(LexFailure { error: LexError::TooManyTokens, span: Span::new(index, index + 1) });
+        }
+        let start = index;
+        let kind;
+        if is_digit(byte) || (byte == b'.' && index + 1 < len && is_digit(source[index + 1])) {
+            match scan_number(source, start) {
+                Ok(end) => {
+                    index = end;
+                    kind = TokenKind::Number;
+                }
+                Err(span) => return Err(LexFailure { error: LexError::BadNumber, span }),
+            }
+        } else if is_ident_start(byte) {
+            index += 1;
+            while index < len && is_ident_continue(source[index]) {
+                index += 1;
+            }
+            kind = if is_word(source, start, index, b"to") {
+                TokenKind::To
+            } else if is_word(source, start, index, b"as") {
+                TokenKind::As
+            } else if is_word(source, start, index, b"in") {
+                TokenKind::In
+            } else {
+                TokenKind::Ident
+            };
+        } else {
+            index += 1;
+            kind = match byte {
+                b'+' => TokenKind::Plus,
+                b'-' => TokenKind::Minus,
+                b'*' => {
+                    if index < len && source[index] == b'*' {
+                        index += 1;
+                        TokenKind::StarStar
+                    } else {
+                        TokenKind::Star
+                    }
+                }
+                b'/' => TokenKind::Slash,
+                b'^' => TokenKind::Caret,
+                b'(' => TokenKind::LParen,
+                b')' => TokenKind::RParen,
+                _ => {
+                    if byte >= 0x80 {
+                        return Err(LexFailure { error: LexError::NonAscii, span: Span::new(start, index) });
+                    }
+                    return Err(LexFailure { error: LexError::UnexpectedByte, span: Span::new(start, index) });
+                }
+            };
+        }
+        tokens.push(Token { kind, span: Span::new(start, index) });
+    }
+    Ok(tokens)
+}
+
+/// [`lex`], under the name that a caller expecting a token stream may look for.
+pub fn tokenize(source: &[u8]) -> Result<Vec<Token>, LexFailure> {
+    lex(source)
+}
+
+/// The text of one token, for a caller that wants the spelling rather than the kind.
+pub fn token_text<'a>(source: &'a [u8], token: Token) -> &'a [u8] {
+    &source[token.span.start as usize..token.span.end as usize]
+}
+
+/// The text of a span.
+pub fn span_text<'a>(source: &'a [u8], span: Span) -> &'a [u8] {
+    &source[span.start as usize..span.end as usize]
+}
+
+/// A number token's value, read by the milestone-one literal reader.
+///
+/// The lexer has already checked the shape, so `BadLiteral` here would mean that the two disagree;
+/// an out-of-range value is still a real answer for a caller.
+pub fn token_number<'a>(source: &'a [u8], token: Token) -> Result<crate::number::Num, crate::number::NumError> {
+    parse::parse(token_text(source, token))
+}

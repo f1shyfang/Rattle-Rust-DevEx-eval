@@ -1,0 +1,17 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_test")
+
+# The `qsv` program: `src/main.rt`, with the bounded reader, writer and commands below it. Nothing is
+# exempt from its proofs: the crate and every crate below it are proved by `bazel build //:qsv`.
+rattle_binary(
+    name = "qsv",
+    deps = [
+        "@rattle//library/std",
+    ],
+)
+
+# The crate's `#[test]` functions, run by `bazel test //:qsv_test`.
+rattle_test(
+    name = "qsv_test",
+    crate = ":qsv",
+    size = "small",
+)

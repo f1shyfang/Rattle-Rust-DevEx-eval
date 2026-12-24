@@ -1,0 +1,857 @@
+#![dialect(Rust)]
+
+//! The bounded JSON reader.
+//!
+//! A buffer becomes a [`Document`]: one node per JSON value, held in an arena and reached by a
+//! [`NodeId`]. Nodes are appended once and never moved or removed, so an id a selector holds stays
+//! good for as long as the document lives.
+//!
+//! # What a document may hold
+//!
+//! Two bounds keep a document's ownership finite, and both are in [`crate::bounds`]:
+//!
+//! - [`crate::bounds::MAX_NODES`] nodes, counting a repeated subtree once for each time it is
+//!   parsed rather than once overall, so a small input that spells the same array many times still
+//!   pays for each spelling.
+//! - [`crate::bounds::MAX_DEPTH`] levels of nesting. The root value is at depth 1, so a container
+//!   may hold scalars at depth 64 and no container at depth 65.
+//!
+//! # Numbers
+//!
+//! The reader holds exact integers, and only those: a non-negative integer as a `u64`, and a
+//! negative one as an `i64`. Three forms that JSON admits spell a value it cannot hold exactly, and
+//! they are refused with a diagnostic of their own rather than rounded:
+//!
+//! - a fraction or an exponent, such as `1.2` or `1e3`, which is a float;
+//! - `-0`, which names the negative zero of a float and not the integer zero;
+//! - an integer outside both ranges, such as `18446744073709551616`.
+//!
+//! The one that comes first in the document is the one reported, and only after the whole document
+//! has been read: a byte that breaks the grammar is always the error, wherever it stands relative to
+//! such a number.
+//!
+//! # Duplicate keys
+//!
+//! An object keeps one member per decoded key: the position of the key's first occurrence, holding
+//! the value of its last. `{"a":1,"b":2,"\u0061":3}` reads as `{"a":3,"b":2}`, since `\u0061` decodes
+//! to the same key as `a`. Detecting this costs one index per member and one comparison sort, so a
+//! large object neither copies its keys nor compares them one pair at a time.
+//!
+//! # Sequences
+//!
+//! [`parse_one`] reads one document that starts at or after an offset, and gives it with the offset
+//! just past it, so a caller with a buffer of several documents walks them in one pass. A document
+//! may begin immediately after another when the earlier one ends its own value: an object or an
+//! array ends at its closing brace or bracket, and a string ends at its closing quote. A number,
+//! `true`, `false` or `null` does not, so one of those ends only at the end of the buffer, at JSON
+//! whitespace, or beside a byte that shows where the next value starts. Those bytes are `"`, `[`,
+//! `{`, `]`, `}`, `,` and `:`. So `{"a":1}{"a":2}`, `[1][2]`, `1{}`, `1"a"` and `"a""b"` each hold
+//! two documents, while `01`, `1-2`, `truefalse`, `1true` and `1null` do not: a scalar that runs
+//! into another token is one bad token, not two good ones.
+//!
+//! [`parse`] instead takes the whole buffer as one document and allows only whitespace after it,
+//! and [`parse_many`] holds every document that [`parse_one`] finds.
+//!
+//! # Selectors
+//!
+//! A selector borrows the document and carries [`NodeId`]s, so an ordered lookup, an index or a
+//! range costs no copy of a subtree. `member_index`, `member_value` and `elements` are the borrowed
+//! view a selector needs, and a synthetic array of several selections is a `Vec<NodeId>` that the
+//! renderer writes without touching the source nodes.
+
+use std::cmp::Ordering;
+use std::mem;
+use std::str;
+
+use crate::bounds;
+use crate::json_string;
+
+/// Where a node lives: its index in its document's arena.
+///
+/// The field is private, so a value of this type can only come from a [`Document`]. No caller can
+/// spell an id that no node took, or one of another document, which is what lets the accessors
+/// below treat the id they are handed as one of theirs.
+#[derive(Clone, Copy)]
+pub struct NodeId(usize);
+
+impl NodeId {
+    /// Where the node stands in its document's arena.
+    pub fn index(self) -> usize {
+        self.0
+    }
+}
+
+/// One JSON value.
+pub enum Node {
+    Null,
+    Bool(bool),
+    /// A negative integer that fits `i64`.
+    Int(i64),
+    /// A non-negative integer that fits `u64`.
+    Uint(u64),
+    /// A string, decoded and kept exactly as its escapes decoded it.
+    Str(String),
+    Array(Vec<NodeId>),
+    /// Members as `(key, value)`, in the order the keys first appeared, each key once.
+    Object(Vec<(String, NodeId)>),
+}
+
+impl Node {
+    /// What kind of value this is, for a diagnostic.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Node::Null => "null",
+            Node::Bool(_) => "boolean",
+            Node::Int(_) => "number",
+            Node::Uint(_) => "number",
+            Node::Str(_) => "string",
+            Node::Array(_) => "array",
+            Node::Object(_) => "object",
+        }
+    }
+}
+
+/// A parsed document: its nodes, and the root's.
+pub struct Document {
+    nodes: Vec<Node>,
+    root: NodeId,
+}
+
+impl Document {
+    /// The id of the value the document is.
+    pub fn root(&self) -> NodeId {
+        self.root
+    }
+
+    /// How many nodes the document holds.
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// The node at `id`, when it is one of this document's.
+    ///
+    /// This is the checked view that a selector uses: an id from another document, or one that no
+    /// node took, answers `None` instead of an abort. `node` keeps its panic for the renderer,
+    /// whose ids all come from the document it is given.
+    pub fn get(&self, id: NodeId) -> Option<&Node> {
+        self.nodes.get(id.0)
+    }
+
+    /// The node at `id`, which this document gave.
+    ///
+    /// Private: [`get`](Document::get) is the checked view, and an id can only be one of this
+    /// document's, so no caller can reach the panic below with an id it made up.
+    fn node(&self, id: NodeId) -> &Node {
+        match self.nodes.get(id.0) {
+            Some(node) => node,
+            None => panic!("a node id outside its document"),
+        }
+    }
+
+    /// What kind of value stands at `id`.
+    pub fn kind(&self, id: NodeId) -> &'static str {
+        self.node(id).kind()
+    }
+
+    /// Whether the value at `id` is a string.
+    pub fn is_string(&self, id: NodeId) -> bool {
+        match self.node(id) {
+            Node::Str(_) => true,
+            _ => false,
+        }
+    }
+
+    /// The boolean at `id`, when it is one.
+    pub fn boolean(&self, id: NodeId) -> Option<bool> {
+        match self.node(id) {
+            Node::Bool(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// The negative integer at `id`, when it is one.
+    pub fn integer(&self, id: NodeId) -> Option<i64> {
+        match self.node(id) {
+            Node::Int(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// The non-negative integer at `id`, when it is one.
+    pub fn unsigned_number(&self, id: NodeId) -> Option<u64> {
+        match self.node(id) {
+            Node::Uint(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// The id at `position` of the array at `id`, when that value is an array.
+    pub fn element(&self, id: NodeId, position: usize) -> Option<NodeId> {
+        match self.node(id) {
+            Node::Array(elements) => match elements.get(position) {
+                Some(element) => Some(*element),
+                None => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The text of the value at `id`, when it is a string.
+    pub fn text(&self, id: NodeId) -> Option<&str> {
+        match self.node(id) {
+            Node::Str(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    /// The text of the root, when the root is a string: what `--raw-string` prints.
+    pub fn root_text(&self) -> Option<&str> {
+        self.text(self.root)
+    }
+
+    /// The elements of the value at `id`, when it is an array.
+    pub fn elements(&self, id: NodeId) -> &Vec<NodeId> {
+        match self.node(id) {
+            Node::Array(elements) => elements,
+            _ => panic!("elements of a value that is not an array"),
+        }
+    }
+
+    /// The members of the value at `id`, when it is an object.
+    pub fn members(&self, id: NodeId) -> &Vec<(String, NodeId)> {
+        match self.node(id) {
+            Node::Object(members) => members,
+            _ => panic!("members of a value that is not an object"),
+        }
+    }
+
+    /// The key at `index` of the object at `id`.
+    pub fn key(&self, id: NodeId, index: usize) -> &str {
+        let members = self.members(id);
+        match members.get(index) {
+            Some(member) => &member.0,
+            None => panic!("a member index outside its object"),
+        }
+    }
+
+    /// The value at `index` of the object at `id`.
+    pub fn value_at(&self, id: NodeId, index: usize) -> NodeId {
+        let members = self.members(id);
+        match members.get(index) {
+            Some(member) => member.1,
+            None => panic!("a member index outside its object"),
+        }
+    }
+
+    /// Where `key` stands in the object at `id`, comparing decoded keys.
+    ///
+    /// The search is linear in the object's members, which is what an arena of ordered members can
+    /// offer without a second copy of every key. A selector looks up one key per query step.
+    pub fn member_index(&self, id: NodeId, key: &str) -> Option<usize> {
+        let members = self.members(id);
+        let mut index = 0;
+        while index < members.len() {
+            if members[index].0 == key {
+                return Some(index);
+            }
+            index += 1;
+        }
+        None
+    }
+
+    /// The value of `key` in the object at `id`.
+    pub fn member_value(&self, id: NodeId, key: &str) -> Option<NodeId> {
+        match self.member_index(id, key) {
+            Some(index) => Some(self.value_at(id, index)),
+            None => None,
+        }
+    }
+}
+
+/// Why a buffer is not a JSON document that this reader can hold.
+#[derive(Debug)]
+pub enum ParseError {
+    /// The buffer is not UTF-8.
+    InvalidUtf8,
+    /// There is no value at all.
+    NoValue,
+    /// The buffer ended in the middle of a value.
+    UnexpectedEnd,
+    /// A byte cannot start a value, or cannot stand where it does.
+    UnexpectedByte,
+    /// `true`, `false` or `null` was spelled otherwise.
+    BadLiteral,
+    /// A string was not well formed.
+    BadString(json_string::TextError),
+    /// A number was not well formed: a leading zero, a bare point or a bare exponent.
+    BadNumber,
+    /// A fraction or an exponent, whose value this reader cannot hold exactly.
+    FloatNumber,
+    /// `-0`, whose value this reader cannot hold as an integer.
+    NegativeZero,
+    /// An integer past the range of `i64` and `u64`.
+    IntegerOutOfRange,
+    /// More nodes than a document may hold.
+    TooManyNodes,
+    /// Nested deeper than a document may go.
+    TooDeep,
+    /// Something other than whitespace followed the one document that was asked for.
+    TrailingData,
+}
+
+impl ParseError {
+    /// The reason in words, for a diagnostic or a test.
+    pub fn reason(self) -> &'static str {
+        match self {
+            ParseError::InvalidUtf8 => "bytes that are not UTF-8",
+            ParseError::NoValue => "no JSON value",
+            ParseError::UnexpectedEnd => "JSON that ends early",
+            ParseError::UnexpectedByte => "a byte that no JSON value starts with",
+            ParseError::BadLiteral => "a misspelled true, false or null",
+            ParseError::BadString(inner) => inner.reason(),
+            ParseError::BadNumber => "a malformed number",
+            ParseError::FloatNumber => "a fraction or an exponent, which this reader does not hold",
+            ParseError::NegativeZero => "-0, which this reader does not hold as an integer",
+            ParseError::IntegerOutOfRange => "an integer past the range it holds",
+            ParseError::TooManyNodes => "more nodes than a document may hold",
+            ParseError::TooDeep => "nesting deeper than a document may go",
+            ParseError::TrailingData => "content after the document",
+        }
+    }
+}
+
+/// Where the reader stands in its text.
+struct Cursor<'a> {
+    text: &'a str,
+    at: usize,
+}
+
+impl<'a> Cursor<'a> {
+    /// The byte at the cursor, if the text has one.
+    fn peek(&self) -> Option<u8> {
+        match self.text.as_bytes().get(self.at) {
+            Some(&byte) => Some(byte),
+            None => None,
+        }
+    }
+
+    /// Skips JSON whitespace: a space, a tab, a newline or a carriage return, and nothing else.
+    fn skip_whitespace(&mut self) {
+        loop {
+            match self.peek() {
+                Some(b' ') | Some(b'\n') | Some(b'\t') | Some(b'\r') => self.at += 1,
+                _ => return,
+            }
+        }
+    }
+
+    /// Takes the byte at the cursor.
+    ///
+    /// The next position comes from [`bounds::next_of`], whose contract says it moved by exactly
+    /// one and stayed inside the text. A taken byte never jumps and never leaves the buffer.
+    fn step(&mut self) -> Result<(), ParseError> {
+        match bounds::next_of(self.at, self.text.len()) {
+            Some(next) => {
+                self.at = next;
+                Ok(())
+            }
+            None => Err(ParseError::UnexpectedEnd),
+        }
+    }
+
+    /// Takes the byte at the cursor, which has to be `byte`.
+    fn expect(&mut self, byte: u8) -> Result<(), ParseError> {
+        match self.peek() {
+            Some(found) if found == byte => self.step(),
+            None => Err(ParseError::UnexpectedEnd),
+            Some(_) => Err(ParseError::UnexpectedByte),
+        }
+    }
+}
+
+/// What a number token spells.
+enum Numeral {
+    /// A negative integer that fits `i64`.
+    Int(i64),
+    /// A non-negative integer that fits `u64`.
+    Uint(u64),
+    /// A fraction or an exponent.
+    Fractional,
+    /// `-0`.
+    NegativeZero,
+    /// An integer past the range of `i64` and `u64`.
+    OutOfRange,
+}
+
+/// How many nodes one whole input has created so far.
+///
+/// A whole input, of one document or of several, shares one budget: a node that is parsed,
+/// collapsed away or dropped still counts, so a buffer of many small documents cannot hold more
+/// than a single one may. A streamed line starts a fresh budget, because it is a whole input.
+pub struct Budget {
+    nodes: usize,
+}
+
+impl Budget {
+    /// A budget with no node spent.
+    pub fn new() -> Budget {
+        Budget { nodes: 0 }
+    }
+
+    /// How many nodes the input has created.
+    pub fn used(&self) -> usize {
+        self.nodes
+    }
+}
+
+/// The walk that turns one buffer into one document.
+struct Reader<'a> {
+    cursor: Cursor<'a>,
+    nodes: Vec<Node>,
+    /// The whole input's node total, which this reader charges as it keeps nodes.
+    budget: &'a mut Budget,
+    /// The first number form that the document spells and the reader cannot hold.
+    unsupported: Option<ParseError>,
+}
+
+impl<'a> Reader<'a> {
+    fn new(text: &'a str, budget: &'a mut Budget) -> Reader<'a> {
+        Reader {
+            cursor: Cursor { text: text, at: 0 },
+            nodes: Vec::new(),
+            budget: budget,
+            unsupported: None,
+        }
+    }
+
+    /// Notes a number form that cannot be held, keeping the first of them.
+    fn note(&mut self, reason: ParseError) {
+        if self.unsupported.is_none() {
+            self.unsupported = Some(reason);
+        }
+    }
+
+    /// Keeps a node, charging the whole input's budget before the arena grows.
+    ///
+    /// `admits_node` says one more node is inside the cap, and `kept_nodes` says the total after
+    /// it is one higher and still inside, so the budget can neither pass the cap nor wrap.
+    fn keep(&mut self, node: Node) -> Result<NodeId, ParseError> {
+        if !bounds::admits_node(self.budget.nodes) {
+            return Err(ParseError::TooManyNodes);
+        }
+        self.budget.nodes = bounds::kept_nodes(self.budget.nodes);
+        let at = self.nodes.len();
+        self.nodes.push(node);
+        Ok(NodeId(at))
+    }
+
+    /// Reads one value at `depth`, which is 1 for the root.
+    fn value(&mut self, depth: usize) -> Result<NodeId, ParseError> {
+        if !bounds::admits_depth(depth) {
+            return Err(ParseError::TooDeep);
+        }
+        match self.cursor.peek() {
+            None => Err(ParseError::UnexpectedEnd),
+            Some(b'{') => self.object(depth),
+            Some(b'[') => self.array(depth),
+            Some(b'"') => {
+                let text = self.read_text()?;
+                self.keep(Node::Str(text))
+            }
+            Some(b't') | Some(b'f') | Some(b'n') => {
+                let node = self.read_literal()?;
+                self.keep(node)
+            }
+            Some(b'-') | Some(b'0'..=b'9') => {
+                let node = match self.read_number()? {
+                    Numeral::Uint(number) => Node::Uint(number),
+                    Numeral::Int(number) => Node::Int(number),
+                    Numeral::Fractional => {
+                        self.note(ParseError::FloatNumber);
+                        Node::Null
+                    }
+                    Numeral::NegativeZero => {
+                        self.note(ParseError::NegativeZero);
+                        Node::Null
+                    }
+                    Numeral::OutOfRange => {
+                        self.note(ParseError::IntegerOutOfRange);
+                        Node::Null
+                    }
+                };
+                self.keep(node)
+            }
+            Some(_) => Err(ParseError::UnexpectedByte),
+        }
+    }
+
+    /// Reads the object at the cursor, whose first byte is its opening brace.
+    fn object(&mut self, depth: usize) -> Result<NodeId, ParseError> {
+        self.cursor.step()?;
+        let mut members: Vec<(String, NodeId)> = Vec::new();
+        self.cursor.skip_whitespace();
+        match self.cursor.peek() {
+            None => return Err(ParseError::UnexpectedEnd),
+            Some(b'}') => {
+                self.cursor.step()?;
+                return self.keep(Node::Object(members));
+            }
+            Some(_) => {}
+        }
+        loop {
+            let before = self.cursor.at;
+            self.cursor.skip_whitespace();
+            if self.cursor.peek() != Some(b'"') {
+                return Err(ParseError::UnexpectedByte);
+            }
+            let key = self.read_text()?;
+            self.cursor.skip_whitespace();
+            self.cursor.expect(b':')?;
+            self.cursor.skip_whitespace();
+            let value = self.value(depth + 1)?;
+            members.push((key, value));
+            self.cursor.skip_whitespace();
+            match self.cursor.peek() {
+                Some(b',') => self.cursor.step()?,
+                Some(b'}') => {
+                    self.cursor.step()?;
+                    break;
+                }
+                None => return Err(ParseError::UnexpectedEnd),
+                Some(_) => return Err(ParseError::UnexpectedByte),
+            }
+            if !bounds::positive(before, self.cursor.at) {
+                return Err(ParseError::UnexpectedByte);
+            }
+        }
+        self.keep(Node::Object(collapse(members)))
+    }
+
+    /// Reads the array at the cursor, whose first byte is its opening bracket.
+    fn array(&mut self, depth: usize) -> Result<NodeId, ParseError> {
+        self.cursor.step()?;
+        let mut elements: Vec<NodeId> = Vec::new();
+        self.cursor.skip_whitespace();
+        match self.cursor.peek() {
+            None => return Err(ParseError::UnexpectedEnd),
+            Some(b']') => {
+                self.cursor.step()?;
+                return self.keep(Node::Array(elements));
+            }
+            Some(_) => {}
+        }
+        loop {
+            let before = self.cursor.at;
+            self.cursor.skip_whitespace();
+            let value = self.value(depth + 1)?;
+            elements.push(value);
+            self.cursor.skip_whitespace();
+            match self.cursor.peek() {
+                Some(b',') => self.cursor.step()?,
+                Some(b']') => {
+                    self.cursor.step()?;
+                    break;
+                }
+                None => return Err(ParseError::UnexpectedEnd),
+                Some(_) => return Err(ParseError::UnexpectedByte),
+            }
+            if !bounds::positive(before, self.cursor.at) {
+                return Err(ParseError::UnexpectedByte);
+            }
+        }
+        self.keep(Node::Array(elements))
+    }
+
+    /// Reads the string at the cursor, whose first byte is its opening quote.
+    fn read_text(&mut self) -> Result<String, ParseError> {
+        match json_string::decode(self.cursor.text, self.cursor.at) {
+            Ok((text, end)) => {
+                self.cursor.at = end;
+                Ok(text)
+            }
+            Err(error) => Err(ParseError::BadString(error)),
+        }
+    }
+
+    /// Reads `true`, `false` or `null`.
+    fn read_literal(&mut self) -> Result<Node, ParseError> {
+        let first = match self.cursor.peek() {
+            Some(byte) => byte,
+            None => return Err(ParseError::UnexpectedEnd),
+        };
+        let rest = match first {
+            b't' => "rue",
+            b'f' => "alse",
+            b'n' => "ull",
+            _ => return Err(ParseError::UnexpectedByte),
+        };
+        self.cursor.step()?;
+        let bytes = rest.as_bytes();
+        let mut index = 0;
+        while index < bytes.len() {
+            match self.cursor.peek() {
+                None => return Err(ParseError::UnexpectedEnd),
+                Some(found) => {
+                    if found != bytes[index] {
+                        return Err(ParseError::BadLiteral);
+                    }
+                    self.cursor.step()?;
+                    index += 1;
+                }
+            }
+        }
+        match first {
+            b't' => Ok(Node::Bool(true)),
+            b'f' => Ok(Node::Bool(false)),
+            _ => Ok(Node::Null),
+        }
+    }
+
+    /// Reads the number at the cursor, whose first byte is a minus sign or a digit.
+    ///
+    /// The token is read whole before it is classified, so a malformed tail is a lexical error even
+    /// when its head already names a form that cannot be held.
+    fn read_number(&mut self) -> Result<Numeral, ParseError> {
+        let negative = self.cursor.peek() == Some(b'-');
+        if negative {
+            self.cursor.step()?;
+        }
+        let mut magnitude: u64 = 0;
+        let mut overflowed = false;
+        match self.cursor.peek() {
+            Some(b'0') => {
+                self.cursor.step()?;
+                match self.cursor.peek() {
+                    // A leading zero stands alone: `01` is not a number.
+                    Some(b'0'..=b'9') => return Err(ParseError::BadNumber),
+                    _ => {}
+                }
+            }
+            Some(b'1'..=b'9') => loop {
+                match self.cursor.peek() {
+                    Some(byte) if byte >= b'0' && byte <= b'9' => {
+                        let digit = (byte - b'0') as u64;
+                        match magnitude
+                            .checked_mul(10)
+                            .and_then(|value| value.checked_add(digit))
+                        {
+                            Some(value) => magnitude = value,
+                            None => overflowed = true,
+                        }
+                        self.cursor.step()?;
+                    }
+                    _ => break,
+                }
+            },
+            _ => return Err(ParseError::BadNumber),
+        }
+        let mut fractional = false;
+        if self.cursor.peek() == Some(b'.') {
+            fractional = true;
+            self.cursor.step()?;
+            let mut digits = 0;
+            while let Some(byte) = self.cursor.peek() {
+                if byte < b'0' || byte > b'9' {
+                    break;
+                }
+                self.cursor.step()?;
+                digits += 1;
+            }
+            if digits == 0 {
+                return Err(ParseError::BadNumber);
+            }
+        }
+        if self.cursor.peek() == Some(b'e') || self.cursor.peek() == Some(b'E') {
+            fractional = true;
+            self.cursor.step()?;
+            if self.cursor.peek() == Some(b'+') || self.cursor.peek() == Some(b'-') {
+                self.cursor.step()?;
+            }
+            let mut digits = 0;
+            while let Some(byte) = self.cursor.peek() {
+                if byte < b'0' || byte > b'9' {
+                    break;
+                }
+                self.cursor.step()?;
+                digits += 1;
+            }
+            if digits == 0 {
+                return Err(ParseError::BadNumber);
+            }
+        }
+        if fractional {
+            return Ok(Numeral::Fractional);
+        }
+        if negative {
+            if !overflowed && magnitude == 0 {
+                return Ok(Numeral::NegativeZero);
+            }
+            // `i64` reaches one past `i64::MAX` in the negative direction.
+            if overflowed || magnitude > 9223372036854775808 {
+                return Ok(Numeral::OutOfRange);
+            }
+            return Ok(Numeral::Int(0i64.wrapping_sub(magnitude as i64)));
+        }
+        if overflowed {
+            return Ok(Numeral::OutOfRange);
+        }
+        Ok(Numeral::Uint(magnitude))
+    }
+}
+
+/// One member per decoded key: the first position, holding the last value.
+///
+/// The members are ordered by key through an index vector, so no key is copied and no pair of keys
+/// is compared twice. A `start` that walks the runs of equal keys leaves the rest untouched.
+fn collapse(members: Vec<(String, NodeId)>) -> Vec<(String, NodeId)> {
+    let count = members.len();
+    if count < 2 {
+        return members;
+    }
+    let mut order: Vec<usize> = Vec::new();
+    let mut index = 0;
+    while index < count {
+        order.push(index);
+        index += 1;
+    }
+    order.sort_unstable_by(|left, right| {
+        let left_key = &members[*left].0;
+        let right_key = &members[*right].0;
+        match left_key.cmp(right_key) {
+            Ordering::Equal => (*left).cmp(right),
+            other => other,
+        }
+    });
+    let mut values: Vec<NodeId> = Vec::new();
+    let mut dropped: Vec<bool> = Vec::new();
+    index = 0;
+    while index < count {
+        values.push(members[index].1);
+        dropped.push(false);
+        index += 1;
+    }
+    let mut start = 0;
+    while start < order.len() {
+        let first = order[start];
+        let mut end = start;
+        while end + 1 < order.len() && members[order[end + 1]].0 == members[first].0 {
+            end += 1;
+        }
+        values[first] = members[order[end]].1;
+        let mut at = start + 1;
+        while at <= end {
+            dropped[order[at]] = true;
+            at += 1;
+        }
+        start = end + 1;
+    }
+    let mut kept: Vec<(String, NodeId)> = Vec::new();
+    for (index, member) in members.into_iter().enumerate() {
+        if !dropped[index] {
+            kept.push((member.0, values[index]));
+        }
+    }
+    kept
+}
+
+/// Whether a value that starts with `first` ends itself.
+fn self_delineated(first: u8) -> bool {
+    first == b'{' || first == b'[' || first == b'"'
+}
+
+/// Whether the byte at `at` may follow a value that does not end itself.
+fn at_end_of_value(text: &str, at: usize) -> bool {
+    match text.as_bytes().get(at) {
+        None => true,
+        Some(&byte) => bounds::follows_scalar(byte),
+    }
+}
+
+/// The buffer as text, or the reason it is not.
+fn text_of(bytes: &[u8]) -> Result<&str, ParseError> {
+    match str::from_utf8(bytes) {
+        Ok(text) => Ok(text),
+        Err(_) => Err(ParseError::InvalidUtf8),
+    }
+}
+
+/// Reads the document that starts at or after `at`, and gives it with the offset past it.
+///
+/// With `exact`, the document ends the buffer but for whitespace. Without it, the document ends
+/// where the sequence rule says it does, as the module docs describe.
+fn read_document(
+    text: &str,
+    at: usize,
+    exact: bool,
+    budget: &mut Budget,
+) -> Result<(Document, usize), ParseError> {
+    let mut reader = Reader::new(text, budget);
+    reader.cursor.at = at;
+    reader.cursor.skip_whitespace();
+    let first = match reader.cursor.peek() {
+        Some(byte) => byte,
+        None => return Err(ParseError::NoValue),
+    };
+    let root = reader.value(1)?;
+    let end = reader.cursor.at;
+    if exact {
+        let mut tail = Cursor { text: text, at: end };
+        tail.skip_whitespace();
+        if tail.peek().is_some() {
+            return Err(ParseError::TrailingData);
+        }
+    } else if !self_delineated(first) && !at_end_of_value(text, end) {
+        return Err(ParseError::TrailingData);
+    }
+    // A number form that cannot be held is reported only once the document has read whole, so a
+    // byte that breaks the grammar is always the error, wherever the number stands.
+    if let Some(reason) = reader.unsupported.take() {
+        return Err(reason);
+    }
+    let nodes = mem::take(&mut reader.nodes);
+    Ok((Document { nodes: nodes, root: root }, end))
+}
+
+/// Reads one document from `text` at or after `at`, and gives it with the offset past it.
+///
+/// `budget` is the whole input's node total, which this document charges. A caller that walks a
+/// buffer of several documents passes the same budget to every call.
+pub fn parse_one(
+    text: &str,
+    at: usize,
+    budget: &mut Budget,
+) -> Result<(Document, usize), ParseError> {
+    read_document(text, at, false, budget)
+}
+
+/// Reads a whole buffer as exactly one document, with nothing after it but JSON whitespace.
+///
+/// This is also what `--validate` asks: a document is valid when the reader admits it, so a number
+/// form that the reader cannot hold is refused here as well.
+pub fn parse(bytes: &[u8]) -> Result<Document, ParseError> {
+    let text = text_of(bytes)?;
+    let mut budget = Budget::new();
+    let (document, _) = read_document(text, 0, true, &mut budget)?;
+    Ok(document)
+}
+
+/// Reads every document in a whole buffer, in order, under one node budget.
+pub fn parse_many(bytes: &[u8]) -> Result<Vec<Document>, ParseError> {
+    let text = text_of(bytes)?;
+    let mut budget = Budget::new();
+    let mut documents: Vec<Document> = Vec::new();
+    let mut at = 0;
+    loop {
+        let mut probe = Cursor { text: text, at: at };
+        probe.skip_whitespace();
+        if probe.peek().is_none() {
+            return Ok(documents);
+        }
+        let (document, end) = read_document(text, at, false, &mut budget)?;
+        if end <= at {
+            return Err(ParseError::UnexpectedByte);
+        }
+        documents.push(document);
+        at = end;
+    }
+}

@@ -1,0 +1,12 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+
+pub mod Number
+pub mod Quantity
+
+-- The number vocabulary, so that a contract can write `specs.bounded` and the proofs can open the
+-- definitions in `Number.antt`.
+pub from Rattle.fend.specs.Number use
+    LIMIT, bounded, coprime, fits, gcd_of, is_zero, positive, pow_limit
+
+-- The unit vocabulary: a bounded dimension exponent, and two dimension vectors that are the same.
+pub from Rattle.fend.specs.Quantity use dim_limit, exp_bounded, same_dim, scalar_dim

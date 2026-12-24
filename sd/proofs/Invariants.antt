@@ -1,0 +1,249 @@
+from RattleGenerated.Prelude use ThisTarget, ⊤
+mod invariants ⦃this_target : ThisTarget⦄ where
+use Rattle.sd.crate.given as given
+from Rattle.sd.crate.given use
+    regex-compile-given, regex-emit-emit_alternation-given, regex-emit-emit_node-given,
+    regex-emit-emit_sequence-given, regex-emit-patch_all-given, regex-parse-class_atom-given,
+    regex-parse-class_range-given, regex-parse-closing_brace-given, regex-parse-connection-given,
+    regex-parse-group_atom-given, regex-parse-name_taken-given,
+    regex-parse-new_class-given, regex-parse-parse_alternation-given,
+    regex-parse-scalar_length-given, regex-program-valid-given, regex-replace_unit-given,
+    regex-template-expand-given, regex-template-lookup-given, regex-template-reference-given,
+    regex-template-tokenize-given,
+    regex-template-resolve-given, regex-template-unescape-given, regex-template-validate-given,
+    regex-vm-close-given, regex-vm-search-given
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.sd.crate.given use replace-replace_into-given
+from Rattle.sd.specs use resume, steps
+from native.List use length
+from std.Bool use Bool, cond, false
+from std.List use ◌++◌
+from std.Path use ◌≡◌
+
+-- The scan of `replace_into`.
+--
+-- `scan` has two parts. The first says that what the loop has written, followed by what the rest of
+-- the source still becomes, is what the whole source becomes. `rest` is always a suffix of the
+-- original source, so the two sides describe the same bytes: the accumulated output on the left,
+-- the initial output on the right. At the loop's head this gives the function's `ensures` as soon as
+-- the loop ends, and the loop's first iteration makes it true because `out.old` is then
+-- `args.out.old`, `rest` is the whole source, `made` is 0 and `skip` is false.
+--
+-- The second bounds the count of replacements: each one takes a byte of the source, and one that
+-- takes none (an empty `find`) is followed by a step that copies one, so `made` stays within the
+-- source's length plus one. That is what says the count cannot overflow, which is the one goal that
+-- the dialect's checked add leaves.
+--
+-- `scan-measure` counts what a step can still cost: two per byte left, one less when the previous
+-- step replaced an empty match and this one therefore copies a byte. It is the measure of the
+-- specification too -- `fuel` is `steps false src + 1` -- so the fuel a specification needs is
+-- never a hypothesis, and a step that takes the measure down leaves the rest more than enough.
+-- A measure sees a `&` variable directly, which is why this writes `now.rest`.
+abbrev pub replace-replace_into {𝓁} : replace-replace_into-given {𝓁, _}
+replace-replace_into = record {
+  scan = λ now.
+      ( now.out.old
+          ++ resume now.find.now now.replacement.now now.limit now.made now.skip now.rest.now
+        ≡ now.args.out.old
+          ++ resume now.find.now now.replacement.now now.limit 0 false now.args.source.now)
+      × (now.made + length now.rest.now
+        ≤ length now.args.source.now + cond now.skip 1 0);
+  scan-measure = λ now. steps now.skip now.rest;
+}
+
+-- ## The regular expression engine
+
+-- Every loop of `src/regex` is a bounded scan: a counter that runs to a length it has already
+-- checked, or a fuel that the loop itself spends. The invariants say nothing beyond `⊤`, because
+-- these loops only walk; what they establish is the measure, which falls at every turn: a counter
+-- that advances toward its bound, or a fuel that the loop takes one of before each step.
+
+
+abbrev pub regex-program-valid {𝓁} : regex-program-valid-given {𝓁, _}
+regex-program-valid = record {
+  loop-pc = λ now. ⊤;
+  loop-pc-measure = λ now. now.fuel;
+}
+
+abbrev pub regex-compile {𝓁} : regex-compile-given {𝓁, _}
+regex-compile = record {
+  loop-at = λ now. ⊤;
+  loop-at-measure = λ now. length now.flags - now.at;
+}
+
+abbrev pub regex-parse-new_class {𝓁} : regex-parse-new_class-given {𝓁, _}
+regex-parse-new_class = record {
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. 4 - now.k;
+}
+
+abbrev pub regex-parse-class_range {𝓁} : regex-parse-class_range-given {𝓁, _}
+regex-parse-class_range = record {
+  range = λ now. ⊤;
+  range-measure = λ now. now.fuel;
+}
+
+abbrev pub regex-parse-name_taken {𝓁} : regex-parse-name_taken-given {𝓁, _}
+regex-parse-name_taken = record {
+  loop-at = λ now. ⊤;
+  loop-at-measure = λ now. now.fuel;
+}
+
+abbrev pub regex-parse-connection {𝓁} : regex-parse-connection-given {𝓁, _}
+regex-parse-connection = record {
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. now.count - now.k;
+}
+
+abbrev pub regex-parse-scalar_length {𝓁} : regex-parse-scalar_length-given {𝓁, _}
+regex-parse-scalar_length = record {
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. now.need - now.k;
+}
+
+abbrev pub regex-parse-closing_brace {𝓁} : regex-parse-closing_brace-given {𝓁, _}
+regex-parse-closing_brace = record {
+  loop-at = λ now. ⊤;
+  loop-at-measure = λ now. now.fuel;
+}
+
+abbrev pub regex-parse-class_atom {𝓁} : regex-parse-class_atom-given {𝓁, _}
+regex-parse-class_atom = record {
+  items = λ now. ⊤;
+  items-measure = λ now. now.fuel;
+}
+
+abbrev pub regex-parse-group_atom {𝓁} : regex-parse-group_atom-given {𝓁, _}
+regex-parse-group_atom = record {
+  letters = λ now. ⊤;
+  letters-measure = λ now. now.fuel_left;
+}
+
+abbrev pub regex-parse-parse_alternation {𝓁} : regex-parse-parse_alternation-given {𝓁, _}
+regex-parse-parse_alternation = record {
+  branches = λ now. ⊤;
+  branches-measure = λ now. now.rounds;
+  terms = λ now. ⊤;
+  terms-measure = λ now. now.terms;
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. length now.sequence - now.k;
+  loop-k-2 = λ now. ⊤;
+  loop-k-2-measure = λ now. now.count - now.k;
+}
+
+abbrev pub regex-emit-patch_all {𝓁} : regex-emit-patch_all-given {𝓁, _}
+regex-emit-patch_all = record {
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. length now.holes - now.k;
+}
+
+abbrev pub regex-emit-emit_node {𝓁} : regex-emit-emit_node-given {𝓁, _}
+regex-emit-emit_node = record {
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. now.count - now.k;
+}
+
+abbrev pub regex-emit-emit_sequence {𝓁} : regex-emit-emit_sequence-given {𝓁, _}
+regex-emit-emit_sequence = record {
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. now.count - now.k;
+}
+
+abbrev pub regex-emit-emit_alternation {𝓁} : regex-emit-emit_alternation-given {𝓁, _}
+regex-emit-emit_alternation = record {
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. length now.rest_holes - now.k;
+}
+
+abbrev pub regex-template-reference {𝓁} : regex-template-reference-given {𝓁, _}
+regex-template-reference = record {
+  brace = λ now. ⊤;
+  brace-measure = λ now. now.fuel;
+  loop-fuel = λ now. ⊤;
+  loop-fuel-measure = λ now. now.fuel;
+}
+
+abbrev pub regex-template-validate {𝓁} : regex-template-validate-given {𝓁, _}
+regex-template-validate = record {
+  loop-at = λ now. ⊤;
+  loop-at-measure = λ now. now.fuel;
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. length now.name - now.k;
+}
+
+abbrev pub regex-template-unescape {𝓁} : regex-template-unescape-given {𝓁, _}
+regex-template-unescape = record {
+  walk = λ now. ⊤;
+  walk-measure = λ now. now.fuel;
+}
+
+abbrev pub regex-template-resolve {𝓁} : regex-template-resolve-given {𝓁, _}
+regex-template-resolve = record {
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. length now.name - now.k;
+  loop-k-then-all_digits = λ now. ⊤;
+  loop-k-then-all_digits-measure = λ now. length now.name - now.k;
+}
+
+abbrev pub regex-template-lookup {𝓁} : regex-template-lookup-given {𝓁, _}
+regex-template-lookup = record {
+  loop-at = λ now. ⊤;
+  loop-at-measure = λ now. now.fuel;
+}
+
+abbrev pub regex-template-tokenize {𝓁} : regex-template-tokenize-given {𝓁, _}
+regex-template-tokenize = record {
+  loop-at = λ now. ⊤;
+  loop-at-measure = λ now. now.fuel;
+}
+
+abbrev pub regex-template-expand {𝓁} : regex-template-expand-given {𝓁, _}
+regex-template-expand = record {
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. length now.template.pieces - now.k;
+}
+
+abbrev pub regex-vm-close {𝓁} : regex-vm-close-given {𝓁, _}
+regex-vm-close = record {
+  closure = λ now. ⊤;
+  closure-measure = λ now. now.fuel;
+}
+
+abbrev pub regex-vm-search {𝓁} : regex-vm-search-given {𝓁, _}
+regex-vm-search = record {
+  loop-keys = λ now. ⊤;
+  loop-keys-measure = λ now. now.keys;
+  positions = λ now. ⊤;
+  positions-measure = λ now. length now.unit - now.pos + 1;
+  threads = λ now. ⊤;
+  threads-measure = λ now. length now.clist - now.at;
+}
+
+abbrev pub regex-replace_unit {𝓁} : regex-replace_unit-given {𝓁, _}
+regex-replace_unit = record {
+  scan = λ now. ⊤;
+  scan-measure = λ now. now.fuel;
+}
+
+-- ## The sizes of the recursive functions
+
+-- The parser and the emitter both recurse into a tree, and a tree is finite: each of these
+-- counts the steps that are left, and each recursive call takes one of them first. That is what
+-- makes both functions end, including the two cycles (`parse_alternation` calls `group_atom`,
+-- which calls `parse_alternation`; `emit_node` calls `emit_sequence` and `emit_alternation`,
+-- which call `emit_node`).
+
+abbrev pub regex-parse-parse_alternation-size {𝓁} : given.regex-parse-parse_alternation-size-type {𝓁}
+regex-parse-parse_alternation-size pattern tree fuel depth = fuel
+
+abbrev pub regex-parse-group_atom-size {𝓁} : given.regex-parse-group_atom-size-type {𝓁}
+regex-parse-group_atom-size pattern tree fuel depth = fuel
+
+abbrev pub regex-emit-emit_node-size {𝓁} : given.regex-emit-emit_node-size-type {𝓁}
+regex-emit-emit_node-size tree code index holes fuel = fuel
+
+abbrev pub regex-emit-emit_sequence-size {𝓁} : given.regex-emit-emit_sequence-size-type {𝓁}
+regex-emit-emit_sequence-size tree code node holes fuel = fuel
+
+abbrev pub regex-emit-emit_alternation-size {𝓁} : given.regex-emit-emit_alternation-size-type {𝓁}
+regex-emit-emit_alternation-size tree code start count holes fuel = fuel

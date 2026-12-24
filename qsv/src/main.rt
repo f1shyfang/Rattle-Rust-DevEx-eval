@@ -1,0 +1,40 @@
+#![targets("x86_64-linux")]
+
+//! `qsv`: a bounded CSV rewrite, in Rattle.
+//!
+//! The pieces are the bounded reader (`csv_reader`), the writer (`csv_writer`), the selection
+//! language (`select`), the slice range (`slice`), the commands that share one transport
+//! (`commands`), the command line (`cli`) and one decimal rendering (`decimal`). `caps` is plain
+//! Rattle: it states the caps and the checked counters the other modules call, and the decoder's own
+//! transitions, each with a contract that the build proves.
+//!
+//! The crate root is plain Rattle, so `main` says that it does IO; the modules are in the Rust
+//! dialect, where the build proves their safety.
+
+mod caps;
+
+mod cli;
+
+mod commands;
+
+mod csv_reader;
+
+mod csv_writer;
+
+mod decimal;
+
+mod select;
+
+mod slice;
+
+#[cfg(test)]
+mod select_tests;
+
+#[cfg(test)]
+mod tests;
+
+/// Runs the command line: status 0 for success, 1 for a failure, 2 for a misuse.
+#[unconfined]
+fn main() -> u8 {
+    cli::run()
+}

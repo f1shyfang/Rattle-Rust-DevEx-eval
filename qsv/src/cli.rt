@@ -1,0 +1,903 @@
+#![dialect(Rust)]
+
+//! The command line: the commands, their flags, their help, and the process status.
+//!
+//! # The commands
+//!
+//! ```text
+//! qsv select [OPTIONS] <SELECTION> [INPUT]
+//! qsv slice  [OPTIONS] [INPUT]
+//! qsv count  [OPTIONS] [INPUT]
+//! qsv -h | --help
+//! qsv -V | --version
+//! ```
+//!
+//! `INPUT` is a plain CSV file, or standard input when it is omitted or written `-`. `--` ends
+//! option recognition, so a word after it is a positional whatever it looks like. `-h`/`--help`
+//! prints the summary of the command it stands in, `-V`/`--version` prints the version, and both win
+//! over the rest of the command line once the words before them have been read.
+//!
+//! # Flags
+//!
+//! `-n`/`--no-headers`, `-d`/`--delimiter`, `-f`/`--flexible` and `--invert` are flags; `-s`,
+//! `-e`, `-l` and `-i` take a value. A short bundle is several flags, as in `-nf`, and a value may be
+//! attached to its option, as in `-s3`, or written after it, as in `-s 3`. A long option may attach
+//! its value with `=`, as in `--start=3`. A flag that takes no value refuses one.
+//!
+//! `--delimiter` takes one byte, or the word `tab`, or the two bytes `\t`, so all three spell the
+//! tab. The comma, the semicolon and any other byte are themselves; the quote and the two line ends
+//! are the reader's own syntax, so they are refused rather than taken as delimiters. Without
+//! `--delimiter` the delimiter is a comma, unless the input is named `*.tsv` (a tab) or `*.ssv` (a
+//! semicolon).
+//!
+//! # Statuses
+//!
+//! - 0 for success;
+//! - 1 for a runtime failure: a selection that reads but cannot resolve against the input, a record
+//!   whose quotes break the grammar, a record past a cap, an input that cannot be read, an output
+//!   that cannot be written, a range that runs backwards, an `--end` beside a `--len`, an `--index`
+//!   beside another range option, or an empty input to `select`;
+//! - 2 for a misuse of the command line: an unknown option or command, a repeated option, a value
+//!   the option cannot read, a missing value, a `SELECTION` the grammar does not read, a missing
+//!   `SELECTION`, or a positional too many.
+//!
+//! The split between 1 and 2 is the whole of the difference between a command line that is wrong and
+//! a run that cannot finish: a value the option cannot read -- including a selection text the
+//! grammar does not read -- is a misuse, while a value that reads but names something the input
+//! cannot supply is a failure. `README.md` records it.
+//!
+//! # The messages
+//!
+//! A misuse writes a sentence, the command's usage line, and the pointer to `--help`, all on
+//! standard error, and nothing on standard output. A failure writes its own sentence and one LF.
+//! Both are this rewrite's own words: the oracle's are clap's and qsv's, and `README.md` records
+//! that standard output and the status are what a differential run compares for them.
+
+use crate::commands::{self, Stop as CommandStop};
+use crate::select::{self, SelectError};
+use crate::slice::Slice;
+use std::env;
+use std::string::String;
+use std::vec::Vec;
+
+/// The command line's words, read one at a time.
+///
+/// The words are held once, in order, and a cursor walks them, so a command's reader can look at the
+/// word it has and take the next one for a value without borrowing the list as a whole.
+struct Words {
+    /// Every word of the command line, the program's own name first.
+    list: Vec<String>,
+    /// How many words have been taken.
+    at: usize,
+}
+
+impl Words {
+    /// The words `list`, from its first.
+    fn new(list: Vec<String>) -> Words {
+        Words { list: list, at: 0 }
+    }
+
+    /// The next word, or `None` at the end of the command line.
+    fn next(&mut self) -> Option<String> {
+        let word = match self.list.get(self.at) {
+            Some(word) => word,
+            None => return None,
+        };
+        let mut out = String::new();
+        out.push_str(word.as_str());
+        self.at += 1;
+        Some(out)
+    }
+}
+
+/// What `--version` prints.
+fn version() -> &'static [u8] {
+    b"qsv 30.0.0\n"
+}
+
+/// The summary that `qsv --help` prints.
+fn help() -> &'static [u8] {
+    b"qsv 30.0.0\nA bounded CSV rewrite of qsv: select, slice and count.\n\nUsage: qsv <COMMAND> [OPTIONS] [ARGUMENTS]\n\nCommands:\n  select  Keep the named columns of every record\n  slice   Keep a range of the data records\n  count   Count the data records\n\nOptions:\n  -h, --help     Print this help\n  -V, --version  Print the version\n\nEvery command reads a plain CSV file, or standard input when the input is omitted or `-`.\nThe delimiter is a comma unless --delimiter says otherwise, or the input is named .tsv or .ssv.\nExit status is 0 for success, 1 for a failure and 2 for a misuse.\n"
+}
+
+/// The summary that `qsv select --help` prints.
+fn select_help() -> &'static [u8] {
+    b"qsv select: keep the named columns of every record.\n\nUsage: qsv select [OPTIONS] <SELECTION> [INPUT]\n\nArguments:\n  <SELECTION>  A comma-separated list of positions, names and ranges, optionally led by !\n  [INPUT]      A CSV file, or standard input when omitted or `-`\n\nOptions:\n  -n, --no-headers       Read the first record as data rather than as the header\n  -d, --delimiter <ARG>  The field delimiter: one byte, `tab`, or `\\t`\n  -h, --help             Print this help\n"
+}
+
+/// The summary that `qsv slice --help` prints.
+fn slice_help() -> &'static [u8] {
+    b"qsv slice: keep a range of the data records.\n\nUsage: qsv slice [OPTIONS] [INPUT]\n\nArguments:\n  [INPUT]  A CSV file, or standard input when omitted or `-`\n\nOptions:\n  -s, --start <N>        The first data record to keep, zero-based (default 0)\n  -e, --end <N>          The data record to stop before (default the end of the input)\n  -l, --len <N>          How many data records to keep\n  -i, --index <N>        Keep one data record; no other range option may be given\n      --invert           Keep the records the range does not name\n  -n, --no-headers       Read the first record as data rather than as the header\n  -d, --delimiter <ARG>  The field delimiter: one byte, `tab`, or `\\t`\n  -h, --help             Print this help\n"
+}
+
+/// The summary that `qsv count --help` prints.
+fn count_help() -> &'static [u8] {
+    b"qsv count: count the data records.\n\nUsage: qsv count [OPTIONS] [INPUT]\n\nArguments:\n  [INPUT]  A CSV file, or standard input when omitted or `-`\n\nOptions:\n  -n, --no-headers       Count the first record too, since no record is the header\n  -f, --flexible         Do not check that every record holds the first record's field count\n  -d, --delimiter <ARG>  The field delimiter: one byte, `tab`, or `\\t`\n  -h, --help             Print this help\n"
+}
+
+/// The usage line of the whole command.
+fn top_usage() -> &'static [u8] {
+    b"Usage: qsv <COMMAND> [OPTIONS] [ARGUMENTS]"
+}
+
+/// The usage line of `select`.
+fn select_usage() -> &'static [u8] {
+    b"Usage: qsv select [OPTIONS] <SELECTION> [INPUT]"
+}
+
+/// The usage line of `slice`.
+fn slice_usage() -> &'static [u8] {
+    b"Usage: qsv slice [OPTIONS] [INPUT]"
+}
+
+/// The usage line of `count`.
+fn count_usage() -> &'static [u8] {
+    b"Usage: qsv count [OPTIONS] [INPUT]"
+}
+
+/// How a run ended, for [`run`].
+enum Stop {
+    /// A runtime failure: the sentence and one LF on standard error, and status 1.
+    Failed(Vec<u8>),
+    /// A misuse: the whole text, which ends with its own LF, and status 2.
+    Misused(Vec<u8>),
+}
+
+/// Runs the command line and answers the process status: 0 for success, 1 for a failure, 2 for a
+/// misuse.
+#[unconfined]
+pub fn run() -> u8 {
+    match execute() {
+        Ok(()) => 0,
+        Err(Stop::Failed(message)) => {
+            let mut out = message;
+            out.push(b'\n');
+            commands::write_stderr(out.as_slice());
+            1
+        }
+        Err(Stop::Misused(text)) => {
+            commands::write_stderr(text.as_slice());
+            2
+        }
+    }
+}
+
+/// Reads the arguments, then runs the command they name.
+#[unconfined]
+fn execute() -> Result<(), Stop> {
+    let mut list: Vec<String> = Vec::new();
+    let mut given = match env::try_args() {
+        Ok(given) => given,
+        // An argument that is not text names no command; this rewrite refuses it rather than
+        // aborting the way the standard library's `args` does.
+        Err(_) => return Err(misuse(top_usage(), b"an argument is not valid UTF-8")),
+    };
+    while let Some(word) = given.next() {
+        list.push(word);
+    }
+    let mut arguments = Words::new(list);
+    arguments.next();
+    let command = match arguments.next() {
+        Some(word) => word,
+        None => return Err(misuse(top_usage(), b"a command is required")),
+    };
+    let word = command.as_str();
+    if word == "-h" || word == "--help" {
+        return emit(help());
+    }
+    if word == "-V" || word == "--version" {
+        return emit(version());
+    }
+    if word == "select" {
+        return select_command(&mut arguments);
+    }
+    if word == "slice" {
+        return slice_command(&mut arguments);
+    }
+    if word == "count" {
+        return count_command(&mut arguments);
+    }
+    let mut detail = Vec::new();
+    detail.extend_from_slice(b"unexpected argument '");
+    detail.extend_from_slice(word.as_bytes());
+    detail.extend_from_slice(b"' found; the commands are select, slice and count");
+    Err(misuse(top_usage(), detail.as_slice()))
+}
+
+/// Writes bytes to standard output, mapping the command's own stop into this module's.
+#[unconfined]
+fn emit(bytes: &[u8]) -> Result<(), Stop> {
+    mapped(commands::write_stdout(bytes))
+}
+
+/// Maps a command's failure into the command line's.
+fn mapped(result: Result<(), CommandStop>) -> Result<(), Stop> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(CommandStop::Failed(message)) => Err(Stop::Failed(message)),
+    }
+}
+
+/// One misuse: the sentence, the usage line and the pointer to `--help`.
+fn misuse(usage: &[u8], detail: &[u8]) -> Stop {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"error: ");
+    out.extend_from_slice(detail);
+    out.extend_from_slice(b"\n\n");
+    out.extend_from_slice(usage);
+    out.extend_from_slice(b"\n\nFor more information, try '--help'.\n");
+    Stop::Misused(out)
+}
+
+/// The misuse for an option that is used twice.
+fn repeated(name: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"the argument '");
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(b"' cannot be used multiple times");
+    out
+}
+
+/// The misuse for an option that names nothing.
+fn unexpected(word: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"unexpected argument '");
+    out.extend_from_slice(word.as_bytes());
+    out.extend_from_slice(b"' found");
+    out
+}
+
+/// The misuse for an option that is given a value it does not take.
+fn unexpected_value(name: &str, value: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"unexpected value '");
+    out.extend_from_slice(value.as_bytes());
+    out.extend_from_slice(b"' for '");
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(b"' found; no more were expected");
+    out
+}
+
+/// The misuse for an option whose value is missing.
+fn value_required(name: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"a value is required for '");
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(b"' but none was supplied");
+    out
+}
+
+/// The misuse for a value that is not the number an option reads.
+fn invalid_number(name: &str, value: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"invalid value '");
+    out.extend_from_slice(value.as_bytes());
+    out.extend_from_slice(b"' for '");
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(b"': expected a non-negative integer");
+    out
+}
+
+/// The misuse for a selection text the grammar does not read.
+fn invalid_selection(text: &str, error: &SelectError) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"invalid value '");
+    out.extend_from_slice(text.as_bytes());
+    out.extend_from_slice(b"' for '<SELECTION>': ");
+    out.extend_from_slice(error.reason().as_slice());
+    out
+}
+
+/// The misuse for a positional too many.
+fn unexpected_positional(word: &str, usage: &[u8]) -> Stop {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"unexpected argument '");
+    out.extend_from_slice(word.as_bytes());
+    out.extend_from_slice(b"' found; too many arguments");
+    misuse(usage, out.as_slice())
+}
+
+/// Whether a word may be a long option.
+fn is_long(word: &str) -> bool {
+    let bytes = word.as_bytes();
+    bytes.len() > 2 && bytes[0] == b'-' && bytes[1] == b'-'
+}
+
+/// Whether a word may be a bundle of short options, or one with its value attached.
+fn is_short(word: &str) -> bool {
+    let bytes = word.as_bytes();
+    bytes.len() > 1 && bytes[0] == b'-' && bytes[1] != b'-'
+}
+
+/// A long option's name and the value attached with `=`.
+fn split_long(word: &str) -> (&str, Option<&str>) {
+    let bytes = word.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'=' {
+            return (&word[..at], Some(&word[at + 1..]));
+        }
+        at += 1;
+    }
+    (word, None)
+}
+
+/// One text, owned.
+fn owned(text: &str) -> String {
+    let mut out = String::new();
+    out.push_str(text);
+    out
+}
+
+/// The next argument as an option's value, which may not look like another option.
+fn next_value(arguments: &mut Words, name: &str, usage: &[u8]) -> Result<String, Stop> {
+    match arguments.next() {
+        Some(value) => {
+            let text = value.as_str();
+            if text == "--" || (text.len() > 1 && text.as_bytes()[0] == b'-') {
+                return Err(misuse(usage, value_required(name).as_slice()));
+            }
+            Ok(value)
+        }
+        None => Err(misuse(usage, value_required(name).as_slice())),
+    }
+}
+
+/// The delimiter a `--delimiter` value names.
+///
+/// One byte is that byte, `tab` and the two bytes `\t` are the tab, and anything else is a misuse.
+/// The quote and the two line ends are refused: they are the reader's own syntax, so a run that took
+/// one as a delimiter would have to read a different grammar than the one described here.
+fn delimiter_of(text: &str, usage: &[u8]) -> Result<u8, Stop> {
+    let bytes = text.as_bytes();
+    let byte = if bytes.len() == 1 {
+        bytes[0]
+    } else if text == "tab" || text == "\\t" {
+        b'\t'
+    } else {
+        let mut detail = Vec::new();
+        detail.extend_from_slice(b"invalid value '");
+        detail.extend_from_slice(bytes);
+        detail.extend_from_slice(b"' for '--delimiter': expected one byte, 'tab' or '\\t'");
+        return Err(misuse(usage, detail.as_slice()));
+    };
+    if byte == b'"' || byte == b'\n' || byte == b'\r' {
+        let mut detail = Vec::new();
+        detail.extend_from_slice(b"invalid value '");
+        detail.extend_from_slice(bytes);
+        detail.extend_from_slice(
+            b"' for '--delimiter': the quote and the line ends are the reader's own syntax",
+        );
+        return Err(misuse(usage, detail.as_slice()));
+    }
+    Ok(byte)
+}
+
+/// The number a `--start`, `--end`, `--len` or `--index` value names.
+///
+/// Every one of them is below `2^63`, which is where the oracle's `i64` stops and what keeps a start
+/// plus a length inside the number type: a value at or above it is a misuse, as the oracle's own
+/// deserialization failure is.
+fn number_of(text: &str, name: &str, usage: &[u8]) -> Result<usize, Stop> {
+    match number(text) {
+        Some(value) => {
+            if value > LARGEST_NUMBER {
+                return Err(misuse(usage, number_too_large(name, text).as_slice()));
+            }
+            Ok(value)
+        }
+        None => Err(misuse(usage, invalid_number(name, text).as_slice())),
+    }
+}
+
+/// The largest number a range option takes: `2^63 - 1`.
+const LARGEST_NUMBER: usize = 9223372036854775807;
+
+/// The misuse for a number past [`LARGEST_NUMBER`].
+fn number_too_large(name: &str, value: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"invalid value '");
+    out.extend_from_slice(value.as_bytes());
+    out.extend_from_slice(b"' for '");
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(b"': expected a non-negative integer below 9223372036854775808");
+    out
+}
+
+/// The number that all-digit `text` names, or `None` when it is no number this rewrite holds.
+fn number(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.len() == 0 {
+        return None;
+    }
+    let mut value: usize = 0;
+    let mut at = 0;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        if byte < b'0' || byte > b'9' {
+            return None;
+        }
+        let digit = (byte - b'0') as usize;
+        let stepped = match value.checked_mul(10) {
+            Some(stepped) => stepped,
+            None => return None,
+        };
+        value = match stepped.checked_add(digit) {
+            Some(value) => value,
+            None => return None,
+        };
+        at += 1;
+    }
+    Some(value)
+}
+
+/// Whether `name` ends with `suffix`, which is how the delimiter of an input is inferred.
+fn ends_with(name: &str, suffix: &str) -> bool {
+    let bytes = name.as_bytes();
+    let tail = suffix.as_bytes();
+    if tail.len() > bytes.len() {
+        return false;
+    }
+    let base = bytes.len() - tail.len();
+    let mut at = 0;
+    while at < tail.len() {
+        if bytes[base + at] != tail[at] {
+            return false;
+        }
+        at += 1;
+    }
+    true
+}
+
+/// The delimiter a run reads with: the one given, or the one the input's name infers, or a comma.
+fn effective_delimiter(given: Option<u8>, input: Option<&str>) -> u8 {
+    match given {
+        Some(byte) => byte,
+        None => match input {
+            Some(name) => {
+                if ends_with(name, ".tsv") {
+                    b'\t'
+                } else if ends_with(name, ".ssv") {
+                    b';'
+                } else {
+                    b','
+                }
+            }
+            None => b',',
+        },
+    }
+}
+
+/// The input a run reads, as the path the commands take.
+fn path_of(input: &Option<String>) -> Option<&str> {
+    match input {
+        Some(name) => Some(name.as_str()),
+        None => None,
+    }
+}
+
+/// `qsv select SELECTION [INPUT]`.
+#[unconfined]
+fn select_command(arguments: &mut Words) -> Result<(), Stop> {
+    let mut headers = true;
+    let mut seen_headers = false;
+    let mut seen_delimiter = false;
+    let mut delimiter: Option<u8> = None;
+    let mut selection: Option<String> = None;
+    let mut input: Option<String> = None;
+    let mut positionals: usize = 0;
+    let mut only_positionals = false;
+    while let Some(argument) = arguments.next() {
+        let word = argument.as_str();
+        if !only_positionals && word == "--" {
+            only_positionals = true;
+            continue;
+        }
+        if !only_positionals && is_long(word) {
+            let (name, value) = split_long(word);
+            if name == "--help" {
+                if let Some(attached) = value {
+                    return Err(misuse(select_usage(), unexpected_value(name, attached).as_slice()));
+                }
+                return emit(select_help());
+            }
+            if name == "--no-headers" {
+                if let Some(attached) = value {
+                    return Err(misuse(select_usage(), unexpected_value(name, attached).as_slice()));
+                }
+                if seen_headers {
+                    return Err(misuse(select_usage(), repeated(name).as_slice()));
+                }
+                seen_headers = true;
+                headers = false;
+                continue;
+            }
+            if name == "--delimiter" {
+                if seen_delimiter {
+                    return Err(misuse(select_usage(), repeated(name).as_slice()));
+                }
+                seen_delimiter = true;
+                let text = match value {
+                    Some(attached) => owned(attached),
+                    None => next_value(arguments, name, select_usage())?,
+                };
+                delimiter = Some(delimiter_of(text.as_str(), select_usage())?);
+                continue;
+            }
+            return Err(misuse(select_usage(), unexpected(word).as_slice()));
+        }
+        if !only_positionals && is_short(word) {
+            let bytes = word.as_bytes();
+            let mut at = 1;
+            while at < bytes.len() {
+                let byte = bytes[at];
+                at += 1;
+                if byte == b'h' {
+                    return emit(select_help());
+                }
+                if byte == b'n' {
+                    if seen_headers {
+                        return Err(misuse(select_usage(), repeated("--no-headers").as_slice()));
+                    }
+                    seen_headers = true;
+                    headers = false;
+                    continue;
+                }
+                if byte == b'd' {
+                    if seen_delimiter {
+                        return Err(misuse(select_usage(), repeated("--delimiter").as_slice()));
+                    }
+                    seen_delimiter = true;
+                    let rest = &word[at..];
+                    let text = if rest.len() == 0 {
+                        next_value(arguments, "--delimiter", select_usage())?
+                    } else {
+                        owned(rest)
+                    };
+                    delimiter = Some(delimiter_of(text.as_str(), select_usage())?);
+                    break;
+                }
+                return Err(short_misuse(bytes, at - 1, select_usage()));
+            }
+            continue;
+        }
+        positionals += 1;
+        if positionals == 1 {
+            selection = Some(argument);
+        } else if positionals == 2 {
+            input = Some(argument);
+        } else {
+            return Err(unexpected_positional(word, select_usage()));
+        }
+    }
+    let text = match selection {
+        Some(text) => text,
+        None => {
+            return Err(misuse(
+                select_usage(),
+                b"the following required arguments were not provided:\n  <SELECTION>",
+            ));
+        }
+    };
+    // The selection's text is checked with the command line: a text the grammar does not read is a
+    // misuse of it, while a selection that reads but names something the input does not hold is the
+    // command's own runtime failure. The command parses the text again, which is cheap and keeps one
+    // reader of the language.
+    match select::parse(text.as_str()) {
+        Ok(_selection) => {}
+        Err(error) => {
+            if error.is_syntax() {
+                let detail = invalid_selection(text.as_str(), &error);
+                return Err(misuse(select_usage(), detail.as_slice()));
+            }
+        }
+    }
+    let path = path_of(&input);
+    let separator = effective_delimiter(delimiter, path);
+    mapped(commands::select(text.as_str(), path, separator, headers))
+}
+
+/// `qsv slice [OPTIONS] [INPUT]`.
+#[unconfined]
+fn slice_command(arguments: &mut Words) -> Result<(), Stop> {
+    let mut headers = true;
+    let mut seen_headers = false;
+    let mut seen_delimiter = false;
+    let mut seen_invert = false;
+    let mut seen_start = false;
+    let mut seen_end = false;
+    let mut seen_len = false;
+    let mut seen_index = false;
+    let mut delimiter: Option<u8> = None;
+    let mut range = Slice::new();
+    let mut input: Option<String> = None;
+    let mut positionals: usize = 0;
+    let mut only_positionals = false;
+    while let Some(argument) = arguments.next() {
+        let word = argument.as_str();
+        if !only_positionals && word == "--" {
+            only_positionals = true;
+            continue;
+        }
+        if !only_positionals && is_long(word) {
+            let (name, value) = split_long(word);
+            if name == "--help" {
+                if let Some(attached) = value {
+                    return Err(misuse(slice_usage(), unexpected_value(name, attached).as_slice()));
+                }
+                return emit(slice_help());
+            }
+            if name == "--no-headers" {
+                if let Some(attached) = value {
+                    return Err(misuse(slice_usage(), unexpected_value(name, attached).as_slice()));
+                }
+                if seen_headers {
+                    return Err(misuse(slice_usage(), repeated(name).as_slice()));
+                }
+                seen_headers = true;
+                headers = false;
+                continue;
+            }
+            if name == "--invert" {
+                if let Some(attached) = value {
+                    return Err(misuse(slice_usage(), unexpected_value(name, attached).as_slice()));
+                }
+                if seen_invert {
+                    return Err(misuse(slice_usage(), repeated(name).as_slice()));
+                }
+                seen_invert = true;
+                range.set_invert(true);
+                continue;
+            }
+            if name == "--delimiter" {
+                if seen_delimiter {
+                    return Err(misuse(slice_usage(), repeated(name).as_slice()));
+                }
+                seen_delimiter = true;
+                let text = match value {
+                    Some(attached) => owned(attached),
+                    None => next_value(arguments, name, slice_usage())?,
+                };
+                delimiter = Some(delimiter_of(text.as_str(), slice_usage())?);
+                continue;
+            }
+            if name == "--start" || name == "--end" || name == "--len" || name == "--index" {
+                let already = match name {
+                    "--start" => seen_start,
+                    "--end" => seen_end,
+                    "--len" => seen_len,
+                    _ => seen_index,
+                };
+                if already {
+                    return Err(misuse(slice_usage(), repeated(name).as_slice()));
+                }
+                let text = match value {
+                    Some(attached) => owned(attached),
+                    None => next_value(arguments, name, slice_usage())?,
+                };
+                let value = number_of(text.as_str(), name, slice_usage())?;
+                if name == "--start" {
+                    seen_start = true;
+                    range.set_start(value);
+                } else if name == "--end" {
+                    seen_end = true;
+                    range.set_end(value);
+                } else if name == "--len" {
+                    seen_len = true;
+                    range.set_len(value);
+                } else {
+                    seen_index = true;
+                    range.set_index(value);
+                }
+                continue;
+            }
+            return Err(misuse(slice_usage(), unexpected(word).as_slice()));
+        }
+        if !only_positionals && is_short(word) {
+            let bytes = word.as_bytes();
+            let mut at = 1;
+            while at < bytes.len() {
+                let byte = bytes[at];
+                at += 1;
+                if byte == b'h' {
+                    return emit(slice_help());
+                }
+                if byte == b'n' {
+                    if seen_headers {
+                        return Err(misuse(slice_usage(), repeated("--no-headers").as_slice()));
+                    }
+                    seen_headers = true;
+                    headers = false;
+                    continue;
+                }
+                if byte == b'd' || byte == b's' || byte == b'e' || byte == b'l' || byte == b'i' {
+                    let long = match byte {
+                        b'd' => "--delimiter",
+                        b's' => "--start",
+                        b'e' => "--end",
+                        b'l' => "--len",
+                        _ => "--index",
+                    };
+                    let rest = &word[at..];
+                    let text = if rest.len() == 0 {
+                        next_value(arguments, long, slice_usage())?
+                    } else {
+                        owned(rest)
+                    };
+                    if byte == b'd' {
+                        if seen_delimiter {
+                            return Err(misuse(slice_usage(), repeated(long).as_slice()));
+                        }
+                        seen_delimiter = true;
+                        delimiter = Some(delimiter_of(text.as_str(), slice_usage())?);
+                    } else {
+                        let already = match byte {
+                            b's' => seen_start,
+                            b'e' => seen_end,
+                            b'l' => seen_len,
+                            _ => seen_index,
+                        };
+                        if already {
+                            return Err(misuse(slice_usage(), repeated(long).as_slice()));
+                        }
+                        let value = number_of(text.as_str(), long, slice_usage())?;
+                        if byte == b's' {
+                            seen_start = true;
+                            range.set_start(value);
+                        } else if byte == b'e' {
+                            seen_end = true;
+                            range.set_end(value);
+                        } else if byte == b'l' {
+                            seen_len = true;
+                            range.set_len(value);
+                        } else {
+                            seen_index = true;
+                            range.set_index(value);
+                        }
+                    }
+                    break;
+                }
+                return Err(short_misuse(bytes, at - 1, slice_usage()));
+            }
+            continue;
+        }
+        positionals += 1;
+        if positionals == 1 {
+            input = Some(argument);
+        } else {
+            return Err(unexpected_positional(word, slice_usage()));
+        }
+    }
+    let path = path_of(&input);
+    let separator = effective_delimiter(delimiter, path);
+    mapped(commands::slice(&range, path, separator, headers))
+}
+
+/// `qsv count [OPTIONS] [INPUT]`.
+#[unconfined]
+fn count_command(arguments: &mut Words) -> Result<(), Stop> {
+    let mut headers = true;
+    let mut seen_headers = false;
+    let mut seen_flexible = false;
+    let mut seen_delimiter = false;
+    let mut flexible = false;
+    let mut delimiter: Option<u8> = None;
+    let mut input: Option<String> = None;
+    let mut positionals: usize = 0;
+    let mut only_positionals = false;
+    while let Some(argument) = arguments.next() {
+        let word = argument.as_str();
+        if !only_positionals && word == "--" {
+            only_positionals = true;
+            continue;
+        }
+        if !only_positionals && is_long(word) {
+            let (name, value) = split_long(word);
+            if name == "--help" {
+                if let Some(attached) = value {
+                    return Err(misuse(count_usage(), unexpected_value(name, attached).as_slice()));
+                }
+                return emit(count_help());
+            }
+            if name == "--no-headers" {
+                if let Some(attached) = value {
+                    return Err(misuse(count_usage(), unexpected_value(name, attached).as_slice()));
+                }
+                if seen_headers {
+                    return Err(misuse(count_usage(), repeated(name).as_slice()));
+                }
+                seen_headers = true;
+                headers = false;
+                continue;
+            }
+            if name == "--flexible" {
+                if let Some(attached) = value {
+                    return Err(misuse(count_usage(), unexpected_value(name, attached).as_slice()));
+                }
+                if seen_flexible {
+                    return Err(misuse(count_usage(), repeated(name).as_slice()));
+                }
+                seen_flexible = true;
+                flexible = true;
+                continue;
+            }
+            if name == "--delimiter" {
+                if seen_delimiter {
+                    return Err(misuse(count_usage(), repeated(name).as_slice()));
+                }
+                seen_delimiter = true;
+                let text = match value {
+                    Some(attached) => owned(attached),
+                    None => next_value(arguments, name, count_usage())?,
+                };
+                delimiter = Some(delimiter_of(text.as_str(), count_usage())?);
+                continue;
+            }
+            return Err(misuse(count_usage(), unexpected(word).as_slice()));
+        }
+        if !only_positionals && is_short(word) {
+            let bytes = word.as_bytes();
+            let mut at = 1;
+            while at < bytes.len() {
+                let byte = bytes[at];
+                at += 1;
+                if byte == b'h' {
+                    return emit(count_help());
+                }
+                if byte == b'n' {
+                    if seen_headers {
+                        return Err(misuse(count_usage(), repeated("--no-headers").as_slice()));
+                    }
+                    seen_headers = true;
+                    headers = false;
+                    continue;
+                }
+                if byte == b'f' {
+                    if seen_flexible {
+                        return Err(misuse(count_usage(), repeated("--flexible").as_slice()));
+                    }
+                    seen_flexible = true;
+                    flexible = true;
+                    continue;
+                }
+                if byte == b'd' {
+                    if seen_delimiter {
+                        return Err(misuse(count_usage(), repeated("--delimiter").as_slice()));
+                    }
+                    seen_delimiter = true;
+                    let rest = &word[at..];
+                    let text = if rest.len() == 0 {
+                        next_value(arguments, "--delimiter", count_usage())?
+                    } else {
+                        owned(rest)
+                    };
+                    delimiter = Some(delimiter_of(text.as_str(), count_usage())?);
+                    break;
+                }
+                return Err(short_misuse(bytes, at - 1, count_usage()));
+            }
+            continue;
+        }
+        positionals += 1;
+        if positionals == 1 {
+            input = Some(argument);
+        } else {
+            return Err(unexpected_positional(word, count_usage()));
+        }
+    }
+    let path = path_of(&input);
+    let separator = effective_delimiter(delimiter, path);
+    mapped(commands::count(path, separator, headers, flexible))
+}
+
+/// The misuse for a byte of a short bundle that names no flag.
+fn short_misuse(bytes: &[u8], at: usize, usage: &[u8]) -> Stop {
+    let mut word = Vec::new();
+    word.push(b'-');
+    word.push(bytes[at]);
+    let text = match std::str::from_utf8(word.as_slice()) {
+        Ok(text) => text,
+        Err(_) => "-",
+    };
+    misuse(usage, unexpected(text).as_slice())
+}

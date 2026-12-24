@@ -1,0 +1,877 @@
+#![dialect(Rust)]
+
+//! The expression parser: an iterative shunting-yard pass into one bounded flat postfix AST.
+//!
+//! # The grammar
+//!
+//! ```text
+//! expr        := sum (conversion)*
+//! sum         := product (('+' | '-') product)*
+//! product     := unit_mul (('*' | '/') unit_mul)*
+//! unit_mul    := unary (IDENT)*                 -- an attached or spaced unit suffix
+//! unary       := ('+' | '-')* power
+//! power       := atom (('^' | '**') unary)?     -- right associative
+//! atom        := NUMBER | IDENT | '(' expr ')'
+//! conversion  := ('to' | 'as' | 'in') target
+//! target      := 'fraction' | target_factor (('*' | '/') target_factor)*
+//! target_factor := target_atom (('^' | '**') SIGN? INTEGER)?
+//! target_atom := (IDENT | 'in') | '(' target ')'
+//! ```
+//!
+//! There is no general implicit multiplication: `2(3)` and `2 3` are refused. The one implicit
+//! product is the unit-suffix rule, and it sits below the power rule so that `3 m^2` is
+//! `3 * (m^2)`, not `(3 * m)^2`.
+//!
+//! # Units and the word `in`
+//!
+//! A unit identifier is resolved to a [`Name`] here, so the evaluator never reads the source: an
+//! identifier that names no unit is `UnknownUnit`. A conversion target is composed into the
+//! [`Display`] that its factors make, so a target names a display rather than a magnitude.
+//!
+//! `in` is both the inch symbol and the conversion keyword, and each one decides for itself. In an
+//! operand position it is the inch unit, as in `1 in` and `in`. After a complete expression it is a
+//! conversion when a target follows, as in `1 m in cm`; when the expression so far is a bare number
+//! and the `in` has no target, it is the inch unit, as in `1 in` and `2 in in cm`. Once a unit has
+//! been read, a failing target is that target's error, which is what keeps `1 m in` an
+//! `EmptyConversionTarget`. Inside a target, an `in` where an atom is expected is the inch unit, so
+//! `1 m to in` is a conversion to inches.
+//!
+//! `fraction` is the one formatting target: `to fraction`, `as fraction` and `in fraction` ask for
+//! the answer's magnitude to be written as an exact fraction, and the value's display is unchanged,
+//! so `1/3 m to fraction` is `1/3 m`. It is not a unit and not a display, so it never becomes a
+//! [`Display`]; it is a [`Node::Fraction`], and the choice of text travels with the value through
+//! evaluation, so `(1/3 to fraction) + 1` is `4/3` while `1 + (1/3 to fraction)` is
+//! `approx. 1.3333333333`, the left operand's formatting winning just as its display does. A later
+//! conversion keeps the chosen text.
+//!
+//! # Why this shape
+//!
+//! The parser never recurses over the expression. Tokens are read once; operators wait on an explicit
+//! stack; each operator is popped once, so the work is linear in the token count. The result is one
+//! flat postfix sequence, which the evaluator walks with its own explicit stack. Long prefix chains
+//! and long right-associative power chains therefore cost time, not Rust call-stack depth.
+//!
+//! The caps are independent where the token cap allows it:
+//!
+//! * [`MAX_PAREN_DEPTH`] = 64 nested parentheses;
+//! * [`MAX_PREFIX_SIGNS`] = 1023 prefix signs;
+//! * [`MAX_POWER_LINKS`] = 511 `^` or `**` links, the most that 1024 tokens can hold;
+//! * [`MAX_NODES`] = 2048 postfix nodes, since one suffix identifier contributes both a `Unit` and a
+//!   `UnitMul` node;
+//! * the lexer's 16 KiB source and 1024 tokens.
+//!
+//! The conversion target is a separate span, validated by a bounded recursive target grammar with an
+//! explicit fuel counter and the same nesting cap. Its recursion depth is at most 64, so it cannot
+//! exhaust the call stack.
+//!
+//! A conversion is postfix and may stand inside any parenthesis. Before the target is read, the
+//! pending operators are flushed only up to the nearest enclosing `(`, so `(1 m + 2 m to cm)` converts
+//! the sum and `(1 m to cm) + 1 cm` goes on with the outer sum. The target ends at the next conversion
+//! keyword, or at the `)` that closes the expression the conversion stands in; nested groups inside
+//! the target such as `(km*mm)^7` keep their own parentheses. At the top level there is no enclosing
+//! `)`, so the target extends to the end of the source: `1 m to cm + 1 cm` is read as a target
+//! `cm + 1 cm` and refused, where the oracle would convert and then add. That narrower top-level
+//! scope is deliberate and is recorded in `README.md`.
+//!
+//! # Unsupported
+//!
+//! A unit outside the table in `units.rt` is `UnknownUnit`; a target exponent must be an integer
+//! literal of magnitude at most 32, so `m^(1/2)` and `cm^33` are not targets here. A target of any
+//! number of factors is composed, in the order it writes them, since the source and token caps
+//! already bound how many there can be. `%` is only ever an identifier, non-ASCII unit symbols
+//! are refused, and no implicit product beyond the unit suffix is admitted.
+
+use crate::format;
+use crate::lexer::{self, LexError, Span, Token, TokenKind};
+use crate::number::Num;
+use crate::parse;
+use crate::units::{Display, Name, UnitError};
+
+/// The most nested parentheses that an expression or a conversion target may hold.
+pub const MAX_PAREN_DEPTH: usize = 64;
+
+/// The most prefix `+` or `-` tokens that one expression may hold.
+pub const MAX_PREFIX_SIGNS: usize = 1023;
+
+/// The most `^` or `**` links that one expression may hold.
+pub const MAX_POWER_LINKS: usize = 511;
+
+/// The most postfix nodes that a 1024-token source can produce.
+pub const MAX_NODES: usize = 2048;
+
+/// One node of the flat postfix AST.
+///
+/// A `Unit` is a multiplicative unit factor, resolved to its [`Name`] when the source was read: an
+/// identifier that names no unit in the table is [`ParseError::UnknownUnit`] rather than a node. The
+/// span is kept beside the name for the tests and for a caller that reports where a unit was.
+///
+/// A `Convert` is a postfix conversion whose target is the [`Display`] that the target grammar's
+/// factors compose to: `cm`, `cm^2`, `km/h`. The target is a display and not a magnitude, because a
+/// conversion changes only how the value is written.
+#[derive(Clone)]
+pub enum Node {
+    /// A literal that `parse.rt` already read into a value.
+    Num(Num),
+    /// Pop two values, push their sum.
+    Add,
+    /// Pop two values, push their difference.
+    Sub,
+    /// Pop two values, push their product.
+    Mul,
+    /// Pop two values, push their quotient.
+    Div,
+    /// Pop the exponent and then the base, and push the base raised to the integer exponent.
+    Pow,
+    /// Pop one value and push its negation.
+    Neg,
+    /// Pop one value and push it back: unary plus is the identity.
+    Pos,
+    /// A unit factor: one of the table's names, with the span it came from.
+    Unit { span: Span, name: Name },
+    /// A postfix conversion to the display that the target expression composes to.
+    Convert { target: Display },
+    /// A postfix formatting conversion: the answer's magnitude is written as a fraction.
+    ///
+    /// The value itself does not change, so this node leaves the operand stack as it found it. The
+    /// choice of text travels with the value during evaluation, because it is a property of that
+    /// value's spelling rather than of the whole program: a left operand's choice wins over a right
+    /// operand's, just as its display does.
+    Fraction,
+}
+
+impl Node {
+    /// The unit span that this node applies, when it is a unit factor.
+    pub fn unit_span(&self) -> Option<Span> {
+        match self {
+            Node::Unit { span, .. } => Some(*span),
+            _ => None,
+        }
+    }
+
+    /// The unit name that this node applies, when it is a unit factor.
+    pub fn unit_name(&self) -> Option<Name> {
+        match self {
+            Node::Unit { name, .. } => Some(*name),
+            _ => None,
+        }
+    }
+
+    /// The display that this node converts to, when it is a conversion.
+    pub fn conversion_target(&self) -> Option<&Display> {
+        match self {
+            Node::Convert { target } => Some(target),
+            _ => None,
+        }
+    }
+}
+
+/// What a successful parse answers.
+pub struct Parsed {
+    /// The flat postfix program.
+    pub nodes: Vec<Node>,
+    /// The last conversion target's span, when the expression has a conversion. Every earlier
+    /// conversion is still a `Node::Convert` or `Node::Fraction` in `nodes`.
+    pub target: Option<Span>,
+    /// How many tokens the lexer produced, for the caller that wants the bound.
+    pub tokens: usize,
+}
+
+impl Parsed {
+    /// The conversion target's span, if there is one.
+    pub fn target_span(&self) -> Option<Span> {
+        self.target
+    }
+
+    /// The conversion target's source text, if there is one.
+    pub fn target_text<'a>(&self, source: &'a [u8]) -> Option<&'a [u8]> {
+        match self.target {
+            Some(span) => Some(lexer::span_text(source, span)),
+            None => None,
+        }
+    }
+}
+
+/// What the parser refuses.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum ParseError {
+    SourceTooLong,
+    TooManyTokens,
+    NonAscii,
+    UnexpectedByte,
+    BadNumber,
+    EmptyExpression,
+    UnexpectedEnd,
+    UnexpectedToken,
+    UnbalancedParen,
+    NestingTooDeep,
+    PrefixChainTooLong,
+    PowerChainTooLong,
+    TooManyNodes,
+    NumberOutOfRange,
+    MalformedExpression,
+    UnknownUnit,
+    EmptyConversionTarget,
+    BadConversionTarget,
+}
+
+/// An error and the span to blame.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct ParseFailure {
+    pub error: ParseError,
+    pub span: Span,
+}
+
+/// The operator stack's alphabet.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Op {
+    LParen,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Pow,
+    Neg,
+    Pos,
+    UnitMul,
+}
+
+impl Op {
+    /// The binding power. Prefix signs sit below power and above multiplication.
+    fn precedence(self) -> u8 {
+        match self {
+            Op::Add | Op::Sub => 1,
+            Op::Mul | Op::Div | Op::UnitMul => 2,
+            Op::Neg | Op::Pos => 3,
+            Op::Pow => 4,
+            Op::LParen => 0,
+        }
+    }
+
+    /// Whether equal precedence groups to the right.
+    fn right_associative(self) -> bool {
+        self == Op::Pow
+    }
+
+    /// The postfix node that applying this operator emits.
+    fn node(self) -> Node {
+        match self {
+            Op::Add => Node::Add,
+            Op::Sub => Node::Sub,
+            Op::Mul | Op::UnitMul => Node::Mul,
+            Op::Div => Node::Div,
+            Op::Pow => Node::Pow,
+            Op::Neg => Node::Neg,
+            Op::Pos => Node::Pos,
+            Op::LParen => Node::Pos,
+        }
+    }
+}
+
+/// Maps a lexer refusal to the parser's own error kinds.
+fn from_lex(error: LexError) -> ParseError {
+    match error {
+        LexError::SourceTooLong => ParseError::SourceTooLong,
+        LexError::TooManyTokens => ParseError::TooManyTokens,
+        LexError::NonAscii => ParseError::NonAscii,
+        LexError::UnexpectedByte => ParseError::UnexpectedByte,
+        LexError::BadNumber => ParseError::BadNumber,
+    }
+}
+
+/// Appends a node unless the AST bound is already reached.
+fn push_node(out: &mut Vec<Node>, node: Node, span: Span) -> Result<(), ParseFailure> {
+    if out.len() >= MAX_NODES {
+        return Err(ParseFailure { error: ParseError::TooManyNodes, span });
+    }
+    out.push(node);
+    Ok(())
+}
+
+/// Pops operators until one of lower binding power would stay, then pushes `op`.
+///
+/// Prefix operators are never pushed through this function: they must not pop a pending power, which
+/// is what makes `-2^2` mean `-(2^2)` and `2^-3` mean `2^(-3)`.
+fn push_binary(ops: &mut Vec<Op>, out: &mut Vec<Node>, op: Op, span: Span) -> Result<(), ParseFailure> {
+    while let Some(top) = ops.last() {
+        let top = *top;
+        if top == Op::LParen {
+            break;
+        }
+        let binds_tighter = top.precedence() > op.precedence()
+            || (top.precedence() == op.precedence() && !op.right_associative());
+        if !binds_tighter {
+            break;
+        }
+        match ops.pop() {
+            Some(popped) => push_node(out, popped.node(), span)?,
+            None => return Err(ParseFailure { error: ParseError::MalformedExpression, span }),
+        }
+    }
+    ops.push(op);
+    Ok(())
+}
+
+/// Pops every remaining operator, refusing an unclosed parenthesis.
+fn pop_remaining(ops: &mut Vec<Op>, out: &mut Vec<Node>, span: Span) -> Result<(), ParseFailure> {
+    while let Some(top) = ops.pop() {
+        if top == Op::LParen {
+            return Err(ParseFailure { error: ParseError::UnbalancedParen, span });
+        }
+        push_node(out, top.node(), span)?;
+    }
+    Ok(())
+}
+
+/// Pops operators up to the nearest enclosing `(` and leaves it in place.
+///
+/// A conversion is postfix, so it applies to the complete expression on its left. Inside a
+/// parenthesis that expression is the parenthesized one, not the whole source, which is what makes
+/// `(1 m + 2 m to cm)` convert the sum and `(1 m to cm) + 1 cm` continue with the outer sum. At the
+/// top level there is no `(`, so every operator is flushed, exactly as [`pop_remaining`] does.
+fn pop_to_parenthesis(ops: &mut Vec<Op>, out: &mut Vec<Node>, span: Span) -> Result<(), ParseFailure> {
+    while let Some(top) = ops.last() {
+        let top = *top;
+        if top == Op::LParen {
+            return Ok(());
+        }
+        match ops.pop() {
+            Some(popped) => push_node(out, popped.node(), span)?,
+            None => return Err(ParseFailure { error: ParseError::MalformedExpression, span }),
+        }
+    }
+    Ok(())
+}
+
+/// Checks that a postfix sequence consumes one value and leaves one, which is exactly the invariant
+/// that makes the evaluator's stack safe without a proof for every parse.
+fn validate_postfix(nodes: &[Node]) -> bool {
+    let mut depth = 0usize;
+    for node in nodes {
+        match node {
+            Node::Num(_) | Node::Unit { .. } => depth += 1,
+            Node::Add | Node::Sub | Node::Mul | Node::Div | Node::Pow => {
+                if depth < 2 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            Node::Neg | Node::Pos | Node::Convert { .. } | Node::Fraction => {
+                if depth < 1 {
+                    return false;
+                }
+            }
+        }
+    }
+    depth == 1
+}
+
+/// Consumes one token from the target grammar and charges it to the fuel.
+fn target_token(tokens: &[Token], index: &mut usize, fuel: &mut usize) -> Result<Token, Span> {
+    if *fuel == 0 || *index >= tokens.len() {
+        let span = if *index < tokens.len() {
+            tokens[*index].span
+        } else {
+            Span::new(0, 0)
+        };
+        return Err(span);
+    }
+    *fuel -= 1;
+    let token = tokens[*index];
+    *index += 1;
+    Ok(token)
+}
+
+/// The largest exponent magnitude that a conversion target may name.
+///
+/// It is `units::DIM_LIMIT`, so a target exponent and a dimension exponent are held to the same
+/// bound; `to cm^33` is refused here rather than at the first multiplication.
+pub const MAX_TARGET_EXPONENT: u128 = 32;
+
+/// The refusal that a unit error inside a target becomes.
+fn target_failure(span: Span) -> ParseFailure {
+    ParseFailure { error: ParseError::BadConversionTarget, span }
+}
+
+/// A target atom: a unit name, or a parenthesized target.
+///
+/// `in` is read as the inch unit here, which is what makes `1 m to in` a conversion to inches even
+/// though the Rust fend refuses that spelling.
+fn parse_target_atom(
+    source: &[u8],
+    tokens: &[Token],
+    index: &mut usize,
+    fuel: &mut usize,
+    depth: usize,
+) -> Result<Display, ParseFailure> {
+    if *index >= tokens.len() {
+        return Err(ParseFailure { error: ParseError::BadConversionTarget, span: Span::new(0, 0) });
+    }
+    let token = tokens[*index];
+    if token.kind == TokenKind::Ident || token.kind == TokenKind::In {
+        let name = match format::read_unit_name(lexer::token_text(source, token)) {
+            Some(name) => name,
+            None => return Err(ParseFailure { error: ParseError::UnknownUnit, span: token.span }),
+        };
+        target_token(tokens, index, fuel).map_err(|span| ParseFailure {
+            error: ParseError::BadConversionTarget,
+            span,
+        })?;
+        return Ok(Display::simple(name, 1));
+    }
+    if token.kind == TokenKind::LParen {
+        if depth >= MAX_PAREN_DEPTH {
+            return Err(ParseFailure { error: ParseError::NestingTooDeep, span: token.span });
+        }
+        target_token(tokens, index, fuel).map_err(|span| ParseFailure {
+            error: ParseError::BadConversionTarget,
+            span,
+        })?;
+        let inner = parse_target_expr(source, tokens, index, fuel, depth + 1)?;
+        if *index >= tokens.len() || tokens[*index].kind != TokenKind::RParen {
+            return Err(ParseFailure { error: ParseError::BadConversionTarget, span: token.span });
+        }
+        target_token(tokens, index, fuel).map_err(|span| ParseFailure {
+            error: ParseError::BadConversionTarget,
+            span,
+        })?;
+        return Ok(inner);
+    }
+    Err(ParseFailure { error: ParseError::BadConversionTarget, span: token.span })
+}
+
+/// A target factor: an atom with an optional signed integer power.
+///
+/// The exponent is a literal with no denominator and a magnitude of at most
+/// [`MAX_TARGET_EXPONENT`], so `cm^2` is `Simple(Cm, 2)`, `cm^-1` is `Simple(Cm, -1)` and
+/// `cm^2.5` is refused.
+fn parse_target_factor(
+    source: &[u8],
+    tokens: &[Token],
+    index: &mut usize,
+    fuel: &mut usize,
+    depth: usize,
+) -> Result<Display, ParseFailure> {
+    let at = *index;
+    let atom = parse_target_atom(source, tokens, index, fuel, depth)?;
+    if *index >= tokens.len() {
+        return Ok(atom);
+    }
+    let mark = tokens[*index];
+    if mark.kind != TokenKind::Caret && mark.kind != TokenKind::StarStar {
+        return Ok(atom);
+    }
+    target_token(tokens, index, fuel)
+        .map_err(|span| ParseFailure { error: ParseError::BadConversionTarget, span })?;
+    let mut negative = false;
+    if *index < tokens.len()
+        && (tokens[*index].kind == TokenKind::Plus || tokens[*index].kind == TokenKind::Minus)
+    {
+        if tokens[*index].kind == TokenKind::Minus {
+            negative = true;
+        }
+        target_token(tokens, index, fuel)
+            .map_err(|span| ParseFailure { error: ParseError::BadConversionTarget, span })?;
+    }
+    if *index >= tokens.len() || tokens[*index].kind != TokenKind::Number {
+        return Err(ParseFailure { error: ParseError::BadConversionTarget, span: tokens[at].span });
+    }
+    let number = target_token(tokens, index, fuel)
+        .map_err(|span| ParseFailure { error: ParseError::BadConversionTarget, span })?;
+    let value = match lexer::token_number(source, number) {
+        Ok(value) => value,
+        Err(_) => {
+            return Err(ParseFailure {
+                error: ParseError::BadConversionTarget,
+                span: number.span,
+            })
+        }
+    };
+    if value.denominator() != 1 {
+        return Err(ParseFailure { error: ParseError::BadConversionTarget, span: number.span });
+    }
+    let magnitude = value.magnitude();
+    if magnitude > MAX_TARGET_EXPONENT {
+        return Err(ParseFailure { error: ParseError::BadConversionTarget, span: number.span });
+    }
+    let exponent = if negative { -(magnitude as i32) } else { magnitude as i32 };
+    match atom.pow(exponent) {
+        Ok(display) => Ok(display),
+        Err(_) => Err(ParseFailure { error: ParseError::BadConversionTarget, span: tokens[at].span }),
+    }
+}
+
+/// A target product: factors joined by `*` or `/`, composed into one display.
+fn parse_target_expr(
+    source: &[u8],
+    tokens: &[Token],
+    index: &mut usize,
+    fuel: &mut usize,
+    depth: usize,
+) -> Result<Display, ParseFailure> {
+    let mut display = parse_target_factor(source, tokens, index, fuel, depth)?;
+    while *index < tokens.len() {
+        let join = tokens[*index];
+        if join.kind != TokenKind::Star && join.kind != TokenKind::Slash {
+            break;
+        }
+        target_token(tokens, index, fuel)
+            .map_err(|span| ParseFailure { error: ParseError::BadConversionTarget, span })?;
+        let factor = parse_target_factor(source, tokens, index, fuel, depth)?;
+        let combined = if join.kind == TokenKind::Slash {
+            display.quotient(factor)
+        } else {
+            display.product(factor)
+        };
+        display = match combined {
+            Ok(display) => display,
+            Err(_) => {
+                return Err(ParseFailure {
+                    error: ParseError::BadConversionTarget,
+                    span: join.span,
+                })
+            }
+        };
+    }
+    Ok(display)
+}
+
+/// The first token of a later conversion keyword, the `)` that closes the expression the target
+/// stands in, or the token count: where this target ends.
+///
+/// `to` and `as` always end a target at the target's own nesting level. `in` is both the inch symbol
+/// and a conversion keyword, so it ends a target only where the target already holds a complete
+/// expression: an `in` that stands where an atom is expected is the inch unit, which is what reads
+/// `1 m to in` as a conversion to inches and `1 m to in in cm` as two conversions.
+///
+/// A `(` inside the target opens a target group such as `(km*mm)` and is closed by its own `)`. A `)`
+/// with no matching `(` in the target closes the expression that the conversion stands in, which is
+/// what keeps `(1 m to cm) + 1 cm` from reading `+ 1 cm` as part of the target. At the top level
+/// there is no such close, so the scan reaches the end of the source.
+fn conversion_end(tokens: &[Token], start: usize) -> usize {
+    let mut index = start;
+    let mut after_atom = false;
+    let mut nesting = 0usize;
+    while index < tokens.len() {
+        match tokens[index].kind {
+            TokenKind::To | TokenKind::As => {
+                if nesting == 0 {
+                    return index;
+                }
+                after_atom = false;
+            }
+            TokenKind::In => {
+                if nesting == 0 && after_atom {
+                    return index;
+                }
+                after_atom = true;
+            }
+            TokenKind::LParen => {
+                nesting += 1;
+                after_atom = false;
+            }
+            TokenKind::RParen => {
+                if nesting == 0 {
+                    return index;
+                }
+                nesting -= 1;
+                after_atom = true;
+            }
+            TokenKind::Ident | TokenKind::Number => after_atom = true,
+            _ => after_atom = false,
+        }
+        index += 1;
+    }
+    index
+}
+
+/// The span of a target that is exactly the word `fraction`, which is a formatting conversion.
+///
+/// The word is not a unit, so it never becomes a [`Display`]: a target of `fraction` alone asks for
+/// the answer's magnitude to be written with `format::to_fraction`, keeping whatever display the
+/// value already has. A longer target such as `fraction*m` is left to the unit grammar, which
+/// reports it as an unknown identifier.
+fn fraction_target(source: &[u8], tokens: &[Token], start: usize, end: usize) -> Option<Span> {
+    if end != start + 1 {
+        return None;
+    }
+    let token = tokens[start];
+    if token.kind != TokenKind::Ident {
+        return None;
+    }
+    if !word_is(lexer::token_text(source, token), b"fraction") {
+        return None;
+    }
+    Some(token.span)
+}
+
+/// Whether `text` is exactly `word`.
+fn word_is(text: &[u8], word: &[u8]) -> bool {
+    if text.len() != word.len() {
+        return false;
+    }
+    let mut index = 0usize;
+    while index < word.len() {
+        if text[index] != word[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+/// Reads and validates one conversion target, from `start` up to the exclusive `end`.
+///
+/// The answer is the display that the factors compose to, and the span from the first target token to
+/// the last, with the target grammar's fuel bounded by the token count and its nesting by
+/// [`MAX_PAREN_DEPTH`].
+fn parse_target(
+    source: &[u8],
+    tokens: &[Token],
+    start: usize,
+    end: usize,
+) -> Result<(Display, Span), ParseFailure> {
+    if start >= end {
+        let span = if start < tokens.len() {
+            tokens[start].span
+        } else {
+            Span::new(source.len(), source.len())
+        };
+        return Err(ParseFailure { error: ParseError::EmptyConversionTarget, span });
+    }
+    let mut index = start;
+    let mut fuel = end - start;
+    let display = parse_target_expr(source, tokens, &mut index, &mut fuel, 0)?;
+    if index != end {
+        return Err(ParseFailure { error: ParseError::BadConversionTarget, span: tokens[index].span });
+    }
+    let target = Span::new(tokens[start].span.start as usize, tokens[end - 1].span.end as usize);
+    Ok((display, target))
+}
+
+/// Parses a source into one flat postfix AST.
+///
+/// Every token is read once and every operator is popped once. The method is the ordinary
+/// shunting-yard algorithm with the precedence table in [`Op`]; the postfix result is then checked by
+/// [`validate_postfix`], so a parser bug cannot hand the evaluator an underflowing program.
+pub fn parse(source: &[u8]) -> Result<Parsed, ParseFailure> {
+    let tokens = match lexer::lex(source) {
+        Ok(tokens) => tokens,
+        Err(failure) => {
+            return Err(ParseFailure { error: from_lex(failure.error), span: failure.span });
+        }
+    };
+    let mut out = Vec::new();
+    let mut ops = Vec::new();
+    let mut index = 0usize;
+    let mut depth = 0usize;
+    let mut prefix_signs = 0usize;
+    let mut power_links = 0usize;
+    let mut expect_operand = true;
+    let mut saw_value = false;
+    let mut saw_unit = false;
+    let mut target: Option<Span> = None;
+    while index < tokens.len() {
+        let token = tokens[index];
+        index += 1;
+        match token.kind {
+            TokenKind::Number => {
+                if !expect_operand {
+                    return Err(ParseFailure { error: ParseError::UnexpectedToken, span: token.span });
+                }
+                let value = match parse::parse(lexer::token_text(source, token)) {
+                    Ok(value) => value,
+                    Err(crate::number::NumError::OutOfRange) => {
+                        return Err(ParseFailure { error: ParseError::NumberOutOfRange, span: token.span });
+                    }
+                    Err(_) => return Err(ParseFailure { error: ParseError::BadNumber, span: token.span }),
+                };
+                push_node(&mut out, Node::Num(value), token.span)?;
+                expect_operand = false;
+                saw_value = true;
+            }
+            TokenKind::Ident => {
+                let name = match format::read_unit_name(lexer::token_text(source, token)) {
+                    Some(name) => name,
+                    None => {
+                        return Err(ParseFailure {
+                            error: ParseError::UnknownUnit,
+                            span: token.span,
+                        })
+                    }
+                };
+                if expect_operand {
+                    push_node(&mut out, Node::Unit { span: token.span, name }, token.span)?;
+                } else {
+                    push_binary(&mut ops, &mut out, Op::UnitMul, token.span)?;
+                    push_node(&mut out, Node::Unit { span: token.span, name }, token.span)?;
+                }
+                expect_operand = false;
+                saw_value = true;
+                saw_unit = true;
+            }
+            TokenKind::Plus | TokenKind::Minus => {
+                if expect_operand {
+                    prefix_signs += 1;
+                    if prefix_signs > MAX_PREFIX_SIGNS {
+                        return Err(ParseFailure {
+                            error: ParseError::PrefixChainTooLong,
+                            span: token.span,
+                        });
+                    }
+                    ops.push(if token.kind == TokenKind::Minus { Op::Neg } else { Op::Pos });
+                } else {
+                    push_binary(
+                        &mut ops,
+                        &mut out,
+                        if token.kind == TokenKind::Minus { Op::Sub } else { Op::Add },
+                        token.span,
+                    )?;
+                    expect_operand = true;
+                }
+            }
+            TokenKind::Star | TokenKind::Slash | TokenKind::Caret | TokenKind::StarStar => {
+                if expect_operand {
+                    return Err(ParseFailure { error: ParseError::UnexpectedToken, span: token.span });
+                }
+                if token.kind == TokenKind::Caret || token.kind == TokenKind::StarStar {
+                    power_links += 1;
+                    if power_links > MAX_POWER_LINKS {
+                        return Err(ParseFailure {
+                            error: ParseError::PowerChainTooLong,
+                            span: token.span,
+                        });
+                    }
+                    push_binary(&mut ops, &mut out, Op::Pow, token.span)?;
+                } else {
+                    push_binary(
+                        &mut ops,
+                        &mut out,
+                        if token.kind == TokenKind::Slash { Op::Div } else { Op::Mul },
+                        token.span,
+                    )?;
+                }
+                expect_operand = true;
+            }
+            TokenKind::LParen => {
+                if !expect_operand {
+                    return Err(ParseFailure { error: ParseError::UnexpectedToken, span: token.span });
+                }
+                depth += 1;
+                if depth > MAX_PAREN_DEPTH {
+                    return Err(ParseFailure { error: ParseError::NestingTooDeep, span: token.span });
+                }
+                ops.push(Op::LParen);
+            }
+            TokenKind::RParen => {
+                if expect_operand {
+                    return Err(ParseFailure { error: ParseError::UnexpectedToken, span: token.span });
+                }
+                let mut closed = false;
+                while let Some(top) = ops.pop() {
+                    if top == Op::LParen {
+                        closed = true;
+                        break;
+                    }
+                    push_node(&mut out, top.node(), token.span)?;
+                }
+                if !closed {
+                    return Err(ParseFailure { error: ParseError::UnbalancedParen, span: token.span });
+                }
+                depth -= 1;
+                expect_operand = false;
+            }
+            TokenKind::To | TokenKind::As => {
+                if expect_operand || !saw_value {
+                    return Err(ParseFailure { error: ParseError::UnexpectedToken, span: token.span });
+                }
+                pop_to_parenthesis(&mut ops, &mut out, token.span)?;
+                let end = conversion_end(&tokens, index);
+                match fraction_target(source, &tokens, index, end) {
+                    Some(span) => {
+                        target = Some(span);
+                        push_node(&mut out, Node::Fraction, token.span)?;
+                    }
+                    None => match parse_target(source, &tokens, index, end) {
+                        Ok((display, span)) => {
+                            target = Some(span);
+                            push_node(&mut out, Node::Convert { target: display }, token.span)?;
+                        }
+                        Err(failure) => return Err(failure),
+                    },
+                }
+                index = end;
+                saw_unit = true;
+            }
+            TokenKind::In => {
+                // `in` is both the inch symbol and the conversion keyword. It converts where the
+                // expression is complete and a target follows, which is `1 m in cm`; it is the inch
+                // unit where an operand is expected, as in `1 in`, and after a bare number whose
+                // `in` has no target, as in `2 in in cm`. After a unit has been read, a failing
+                // target is that target's error and not an inch, so `1 m in` stays
+                // `EmptyConversionTarget`.
+                let mut converted = false;
+                if !expect_operand && saw_value {
+                    let end = conversion_end(&tokens, index);
+                    match fraction_target(source, &tokens, index, end) {
+                        Some(span) => {
+                            pop_to_parenthesis(&mut ops, &mut out, token.span)?;
+                            target = Some(span);
+                            push_node(&mut out, Node::Fraction, token.span)?;
+                            index = end;
+                            converted = true;
+                            saw_unit = true;
+                        }
+                        None => match parse_target(source, &tokens, index, end) {
+                            Ok((display, span)) => {
+                                pop_to_parenthesis(&mut ops, &mut out, token.span)?;
+                                target = Some(span);
+                                push_node(&mut out, Node::Convert { target: display }, token.span)?;
+                                index = end;
+                                converted = true;
+                                saw_unit = true;
+                            }
+                            Err(failure) => {
+                                if saw_unit {
+                                    return Err(failure);
+                                }
+                            }
+                        },
+                    }
+                }
+                if !converted {
+                    let name = Name::Inch;
+                    if expect_operand {
+                        push_node(&mut out, Node::Unit { span: token.span, name }, token.span)?;
+                    } else {
+                        push_binary(&mut ops, &mut out, Op::UnitMul, token.span)?;
+                        push_node(&mut out, Node::Unit { span: token.span, name }, token.span)?;
+                    }
+                    expect_operand = false;
+                    saw_value = true;
+                    saw_unit = true;
+                }
+            }
+        }
+        if out.len() > MAX_NODES {
+            return Err(ParseFailure { error: ParseError::TooManyNodes, span: token.span });
+        }
+    }
+    if expect_operand {
+        // An empty source has no expression at all, which the command line treats as no result. A
+        // source that is only prefix signs (`-`, `--`) is an expression with a missing operand, not
+        // an empty source, so it is refused rather than answering nothing.
+        let no_expression = !saw_value && ops.is_empty();
+        return Err(ParseFailure {
+            error: if no_expression { ParseError::EmptyExpression } else { ParseError::UnexpectedEnd },
+            span: Span::new(source.len(), source.len()),
+        });
+    }
+    pop_remaining(&mut ops, &mut out, Span::new(source.len(), source.len()))?;
+    if !validate_postfix(&out) {
+        return Err(ParseFailure {
+            error: ParseError::MalformedExpression,
+            span: Span::new(source.len(), source.len()),
+        });
+    }
+    Ok(Parsed { nodes: out, target, tokens: tokens.len() })
+}

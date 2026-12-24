@@ -1,0 +1,372 @@
+#![dialect(Rattle)]
+
+//! The bytecode a pattern compiles to, and the caps everything is checked against.
+//!
+//! A program is a flat `Vec<usize>`: two words for each instruction, so an instruction's index is
+//! twice its `pc`. The first word holds the opcode in its low eight bits and the first argument
+//! above it; the second word holds the second argument. Every jump is an absolute word index, and
+//! `valid` is the check that says every one of them lands inside the code, that every save slot is
+//! inside the capture set, and that every class index is inside the class table.
+//!
+//! The engine's arithmetic is written against these caps: a pattern is at most 4 KiB, a program at
+//! most 512 instructions, a unit of input at most 8 MiB, and a run may dispatch at most 64 million
+//! instructions for a unit. `sum`, `mul`, `step` and `back` are the additions, multiplications and
+//! subtractions, and each is a wrapping operation whose callers keep both sides far below the top
+//! of a `usize`; the caps here are what make that true.
+
+/// The longest pattern the parser accepts, in bytes.
+pub const MAX_PATTERN: usize = 4096;
+
+/// The longest replacement the template engine accepts, in bytes.
+pub const MAX_TEMPLATE: usize = 16384;
+
+/// How deeply groups may nest.
+pub const MAX_DEPTH: usize = 32;
+
+/// How many capturing groups a pattern may have, not counting the whole match.
+pub const MAX_GROUPS: usize = 16;
+
+/// How many instructions a program may have.
+pub const MAX_CODE: usize = 512;
+
+/// How many words a program's code may have: two for each instruction.
+pub const MAX_WORDS: usize = MAX_CODE * 2;
+
+/// How many character classes a program may have.
+pub const MAX_CLASSES: usize = 512;
+
+/// The largest unit of input one search runs over.
+pub const MAX_UNIT: usize = 8388608;
+
+/// The largest total input one run processes.
+pub const MAX_TOTAL: usize = 67108864;
+
+/// The largest output one unit may produce.
+pub const MAX_OUTPUT: usize = 67108864;
+
+/// How many instructions one unit may dispatch before the run is refused.
+pub const MAX_DISPATCH: usize = 64000000;
+
+/// How many capture slots a match carries: two for each group, the whole match first.
+pub const SLOTS: usize = 2 * (MAX_GROUPS + 1);
+
+/// A slot no group has written.
+pub const NOWHERE: usize = usize::MAX;
+
+/// Consumes one byte, when it is this byte.
+pub const OP_BYTE: usize = 0;
+
+/// Consumes one byte, when the class's bitmap holds it.
+pub const OP_CLASS: usize = 1;
+
+/// Consumes one valid UTF-8 scalar, except `LF` unless the program's dotall flag is set.
+pub const OP_ANY: usize = 2;
+
+/// Continues at the first target, then at the second: the first is the greedy, or earlier, way.
+pub const OP_SPLIT: usize = 3;
+
+/// Continues at the target.
+pub const OP_JUMP: usize = 4;
+
+/// Records the position in a capture slot.
+pub const OP_SAVE: usize = 5;
+
+/// Continues when the position starts a text or, in multiline mode, a line.
+pub const OP_START: usize = 6;
+
+/// Continues when the position ends a text or, in multiline mode, a line.
+pub const OP_END: usize = 7;
+
+/// Accepts, with the whole match's span in the first two slots.
+pub const OP_MATCH: usize = 8;
+
+/// How many opcodes there are.
+pub const OP_COUNT: usize = 9;
+
+/// `a + b`, without an overflow goal. Every caller keeps both below this module's caps, which are
+/// far under the top of a `usize`.
+///
+/// The clause says what the machine does rather than what the callers mean: the sum wraps at the
+/// top of a `usize`, and `2 ^ 64` is written out because a power is not the number a wrapped sum
+/// leaves. `append_within` compares its lengths with this value, so its own clause is about the
+/// same number, and the caps are what keep the two readings of "the sum" the same one.
+#[total]
+pub fn sum(a: usize, b: usize) -> usize
+    ensures { result ≡ (a + b) % 18446744073709551616 }
+{
+    a.wrapping_add(b)
+}
+
+/// `a * b`, without an overflow goal, under the same caps as `sum`.
+#[total]
+pub fn mul(a: usize, b: usize) -> usize {
+    a.wrapping_mul(b)
+}
+
+/// `a + 1`, without an overflow goal, under the same caps as `sum`.
+#[total]
+pub fn step(a: usize) -> usize {
+    a.wrapping_add(1)
+}
+
+/// `a - b`, without an underflow goal. Every caller checks `b <= a` first.
+#[total]
+pub fn back(a: usize, b: usize) -> usize {
+    a.wrapping_sub(b)
+}
+
+/// Appends `bytes` to `out` when the result stays within `cap` bytes, and says whether it did. The
+/// check is the sum, so it comes before the growth and a refused append leaves `out` as it was. The
+/// room is reserved exactly, so the buffer never grows past what the appends ask for.
+///
+/// The three clauses are the whole of what the callers rely on: an accepted append leaves the
+/// bytes that were there with these ones after them, the sum it compared is inside the cap, and a
+/// refused one leaves the buffer exactly as it was. `proofs/Regex.antt` proves all three, so an
+/// output only ever grows by an append this check accepted, and never past the cap even for a
+/// moment.
+///
+/// `specs/Regex.antt`'s `checked-append` is the same function with the cap as an argument, and its
+/// `checked-append-accepted`, `checked-append-refused` and `checked-append-within` are the same
+/// three facts stated over it. The one difference is the arithmetic: the specification adds two
+/// lengths and this adds them with `sum`, which wraps at the top of a `usize`. `proofs/Regex.antt`'s
+/// `accepts-sum-agrees` and `accepts-sum-agrees-back` say the two checks decide the same way while
+/// the lengths are below that top -- which the caps keep them, but which is a hypothesis there
+/// rather than something a clause of this function states.
+#[total]
+pub fn append_within(out: &mut Vec<u8>, bytes: &[u8], cap: usize) -> bool
+    ensures appends { result ≡ true → out.new ≡ out.old ++ bytes.now }
+    ensures within { result ≡ true → (length out.old + length bytes.now) % 18446744073709551616 ≤ cap }
+    ensures refused { result ≡ false → out.new ≡ out.old }
+{
+    if sum(out.len(), bytes.len()) > cap {
+        return false;
+    }
+    out.reserve_exact(bytes.len());
+    out.extend_from_slice(bytes);
+    true
+}
+
+/// One instruction's first word: an opcode and its first argument.
+#[total]
+pub fn word(op: usize, arg: usize) -> usize {
+    (arg << 8) | op
+}
+
+/// The opcode of a first word.
+#[total]
+pub fn opcode(first: usize) -> usize {
+    first & 0xFF
+}
+
+/// The first argument of a first word.
+#[total]
+pub fn first_arg(first: usize) -> usize {
+    first >> 8
+}
+
+/// Why a pattern or a replacement was refused. The first group is what the pinned engine refuses
+/// too, in its own words; the second is the forms this build does not run, which it says so about.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+#[total]
+pub enum PKind {
+    /// A group that is never closed.
+    UnclosedGroup,
+    /// A character class that is never closed.
+    UnclosedClass,
+    /// A pattern that ends in the middle of an escape.
+    EscapeEnd,
+    /// An escape no regular expression syntax knows.
+    EscapeUnknown,
+    /// A backreference.
+    Backreference,
+    /// Look-ahead or look-behind.
+    Lookaround,
+    /// A `)` with no `(` before it.
+    UnopenedGroup,
+    /// A class range whose start is above its end.
+    ClassRange,
+    /// A repetition with nothing to repeat.
+    RepeatMissing,
+    /// A counted repetition that is never closed.
+    CountedUnclosed,
+    /// An escape this build does not implement, such as `\d`, `\b`, `\x41` or `\p{L}`.
+    EscapeUnsupported,
+    /// An inline group such as `(?i)`, `(?-i)` or `(?i:...)`.
+    InlineUnsupported,
+    /// A lazy quantifier, such as `a*?`.
+    LazyUnsupported,
+    /// A counted repetition, such as `a{2}`.
+    CountedUnsupported,
+    /// A counted repetition whose first bound is not a decimal, such as `a{,2}`.
+    CountedDecimal,
+    /// A capture group name that is never closed, such as `(?<a`.
+    NameUnclosed,
+    /// An empty capture group name, such as `(?<>a)`.
+    NameEmpty,
+    /// A capture group name with a character a name cannot hold, such as `(?<1a>x)`.
+    NameChar,
+    /// A repetition of a body that can match nothing, or that consumes nothing.
+    RepeatUnsupported,
+    /// A negated class, a set operation, a POSIX class or a class member outside ASCII.
+    ClassUnsupported,
+    /// A capture group name that is empty, starts with a digit or holds another character.
+    NameInvalid,
+    /// A capture group name that is already taken.
+    NameDuplicate,
+    /// Groups nested deeper than `MAX_DEPTH`.
+    TooDeep,
+    /// More than `MAX_GROUPS` capture groups.
+    TooManyGroups,
+    /// A pattern longer than `MAX_PATTERN`.
+    TooLong,
+    /// A program that needs more than `MAX_CODE` instructions.
+    TooManyInstructions,
+    /// A flag this build does not run: `i` and `w` are the pinned engine's.
+    FlagUnsupported,
+}
+
+/// Where a parse or a compile went wrong: a span of the pattern, in bytes, and which problem.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct Problem {
+    pub start: usize,
+    pub end: usize,
+    pub kind: PKind,
+}
+
+/// A compiled pattern: its code, its character classes, its groups' names, and the two flags that
+/// decide what `.`, `^` and `$` mean.
+#[derive(Drop)]
+pub struct Program {
+    pub code: Vec<usize>,
+    pub classes: Vec<u32>,
+    pub names: Vec<u8>,
+    pub groups: usize,
+    pub multiline: bool,
+    pub dotall: bool,
+}
+
+/// A match's capture slots: two for each group, so a group `g` starts at slot `2g` and ends at
+/// slot `2g + 1`. A slot that no group wrote is `NOWHERE`.
+#[derive(Clone, Copy)]
+pub struct Caps {
+    pub slots: [usize; SLOTS],
+}
+
+/// Every slot unwritten, which is what a search starts from.
+#[total]
+pub fn no_caps() -> Caps {
+    Caps { slots: [NOWHERE; SLOTS] }
+}
+
+/// The value of one slot, when the index is a slot.
+#[total]
+pub fn slot(caps: &Caps, at: usize) -> Option<usize> {
+    caps.slots.get(at).copied()
+}
+
+/// Writes one slot, when the index is a slot.
+#[total]
+pub fn set_slot(caps: &mut Caps, at: usize, value: usize) {
+    if at < SLOTS {
+        caps.slots[at] = value;
+    }
+}
+
+/// The instruction at `pc`, as its two words.
+#[total]
+pub fn instruction(code: &[usize], pc: usize) -> Option<(usize, usize)> {
+    let first = code.get(pc).copied()?;
+    let second = code.get(step(pc)).copied()?;
+    Some((first, second))
+}
+
+/// How many instructions a program's code holds.
+#[total]
+pub fn instructions(code: &[usize]) -> usize {
+    code.len() / 2
+}
+
+/// Whether a byte is in a class, which is a bitmap of the 128 ASCII bytes in four words.
+#[total]
+pub fn class_has(classes: &[u32], index: usize, byte: u8) -> bool {
+    if byte >= 128 {
+        return false;
+    }
+    let bit = byte as usize;
+    let at = sum(mul(index, 4), bit / 32);
+    let Some(word) = classes.get(at) else {
+        return false;
+    };
+    let mask = 1u32 << (bit % 32);
+    (word & mask) != 0
+}
+
+/// Whether a word index names an instruction of a code of `words` words.
+#[total]
+fn inside(at: usize, words: usize) -> bool {
+    if at >= words {
+        return false;
+    }
+    at % 2 == 0
+}
+
+/// Whether the program's code is one the engine can run: a known opcode, a jump target inside the
+/// code and on an instruction, a save slot inside the capture set, and a class index inside the
+/// table. A program that `valid` refuses is never run.
+///
+/// The two clauses are the bounds an accepted program has, and they are what the rest of the engine
+/// reads its buffer sizes from: a code at most `MAX_WORDS` words, and at most `MAX_GROUPS` groups.
+/// `proofs/Regex.antt` proves both. They are stated over the value the check read, so a caller that
+/// runs a program it accepted knows the code and the group count are inside the caps without
+/// looking at the code again.
+#[total]
+pub fn valid(program: &Program) -> bool
+    ensures small_code { result ≡ true → length program.now.code ≤ types.regex-program-MAX_WORDS }
+    ensures few_groups { result ≡ true → program.now.groups ≤ types.regex-program-MAX_GROUPS }
+{
+    let code = program.code.as_slice();
+    if code.len() > MAX_WORDS {
+        return false;
+    }
+    if code.len() % 2 != 0 {
+        return false;
+    }
+    let classes = program.classes.as_slice();
+    if program.groups > MAX_GROUPS {
+        return false;
+    }
+    let words = code.len();
+    let mut pc = 0;
+    let mut fuel = MAX_WORDS;
+    while pc < words {
+        if fuel == 0 {
+            return false;
+        }
+        fuel -= 1;
+        let Some((first, second)) = instruction(code, pc) else {
+            return false;
+        };
+        let op = opcode(first);
+        let arg = first_arg(first);
+        let ok = if op == OP_BYTE {
+            arg < 256 && second == 0
+        } else if op == OP_CLASS {
+            mul(arg, 4) < classes.len() && second == 0
+        } else if op == OP_ANY || op == OP_START || op == OP_END || op == OP_MATCH {
+            arg == 0 && second == 0
+        } else if op == OP_SPLIT {
+            inside(arg, words) && inside(second, words)
+        } else if op == OP_JUMP {
+            inside(arg, words) && second == 0
+        } else if op == OP_SAVE {
+            arg < SLOTS && second == 0
+        } else {
+            false
+        };
+        if !ok {
+            return false;
+        }
+        pc += 2;
+    }
+    true
+}

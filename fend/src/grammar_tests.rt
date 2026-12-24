@@ -1,0 +1,874 @@
+#![dialect(Rust)]
+
+//! Milestone 2's cases: tokens, spans, the flat postfix AST, its caps and its exact numeric answers.
+//!
+//! These are Rust-dialect tests, so an index or arithmetic mistake in a case is a checked abort, not
+//! an open proof goal. The evaluator itself is Rattle and `#[total]`; the numeric answers here come
+//! from the same `Num` operations that `tests.rt` checks.
+
+use crate::eval::{self, EvalError, Evaluated};
+use crate::format;
+use crate::lexer::{self, LexError, TokenKind};
+use crate::number::NumError;
+use crate::parser::{self, Node, ParseError};
+use crate::units::{Quantity, UnitError};
+
+/// The bytes of a text, as a `Vec`.
+fn bytes(text: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(text);
+    out
+}
+
+/// `count` copies of one byte.
+fn repeated(byte: u8, count: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut index = 0usize;
+    while index < count {
+        out.push(byte);
+        index += 1;
+    }
+    out
+}
+
+/// The text of an answer: a fraction when the value is a plain number, and the oracle's own
+/// magnitude-and-unit text otherwise, or the name of the first error on the way.
+fn outcome(result: Result<Evaluated, EvalError>) -> Vec<u8> {
+    match result {
+        Ok(evaluated) => {
+            let value = evaluated.value.clone();
+            if value.dims().is_scalar() {
+                return format::to_fraction(&value.magnitude());
+            }
+            match format::quantity_text(&value) {
+                Ok(text) => text,
+                Err(error) => unit_error(error),
+            }
+        }
+        Err(error) => eval_error(error),
+    }
+}
+
+/// The name of a unit error.
+fn unit_error(error: UnitError) -> Vec<u8> {
+    match error {
+        UnitError::DimensionOutOfRange => bytes(b"DimensionOutOfRange"),
+        UnitError::ExponentOutOfRange => bytes(b"ExponentOutOfRange"),
+        UnitError::IncompatibleUnits => bytes(b"IncompatibleUnits"),
+        UnitError::DimensionMismatch => bytes(b"DimensionMismatch"),
+        UnitError::Numeric(inner) => number_error(inner),
+    }
+}
+
+/// The name of a numeric error.
+fn number_error(error: NumError) -> Vec<u8> {
+    match error {
+        NumError::ZeroDenominator => bytes(b"ZeroDenominator"),
+        NumError::OutOfRange => bytes(b"OutOfRange"),
+        NumError::ExponentTooLarge => bytes(b"ExponentTooLarge"),
+        NumError::ZeroBaseNegativePower => bytes(b"ZeroBaseNegativePower"),
+        NumError::ZeroToTheZeroPower => bytes(b"ZeroToTheZeroPower"),
+        NumError::EmptyLiteral => bytes(b"EmptyLiteral"),
+        NumError::BadLiteral => bytes(b"BadLiteral"),
+    }
+}
+
+/// The name of an evaluator error.
+fn eval_error(error: EvalError) -> Vec<u8> {
+    match error {
+        EvalError::EmptyExpression => bytes(b"EmptyExpression"),
+        EvalError::LeftoverValues => bytes(b"LeftoverValues"),
+        EvalError::StackUnderflow => bytes(b"StackUnderflow"),
+        EvalError::NonIntegerExponent => bytes(b"NonIntegerExponent"),
+        EvalError::ExponentTooLarge => bytes(b"ExponentTooLarge"),
+        EvalError::DimensionedExponent => bytes(b"DimensionedExponent"),
+        EvalError::Unit(inner) => unit_error(inner),
+        EvalError::Incompatible { .. } => bytes(b"IncompatibleUnits"),
+    }
+}
+
+/// The name of a parser error.
+fn parse_error(error: ParseError) -> Vec<u8> {
+    match error {
+        ParseError::SourceTooLong => bytes(b"SourceTooLong"),
+        ParseError::TooManyTokens => bytes(b"TooManyTokens"),
+        ParseError::NonAscii => bytes(b"NonAscii"),
+        ParseError::UnexpectedByte => bytes(b"UnexpectedByte"),
+        ParseError::BadNumber => bytes(b"BadNumber"),
+        ParseError::EmptyExpression => bytes(b"EmptyExpression"),
+        ParseError::UnexpectedEnd => bytes(b"UnexpectedEnd"),
+        ParseError::UnexpectedToken => bytes(b"UnexpectedToken"),
+        ParseError::UnbalancedParen => bytes(b"UnbalancedParen"),
+        ParseError::NestingTooDeep => bytes(b"NestingTooDeep"),
+        ParseError::PrefixChainTooLong => bytes(b"PrefixChainTooLong"),
+        ParseError::PowerChainTooLong => bytes(b"PowerChainTooLong"),
+        ParseError::TooManyNodes => bytes(b"TooManyNodes"),
+        ParseError::NumberOutOfRange => bytes(b"NumberOutOfRange"),
+        ParseError::MalformedExpression => bytes(b"MalformedExpression"),
+        ParseError::UnknownUnit => bytes(b"UnknownUnit"),
+        ParseError::EmptyConversionTarget => bytes(b"EmptyConversionTarget"),
+        ParseError::BadConversionTarget => bytes(b"BadConversionTarget"),
+    }
+}
+
+/// The answer for one source: its exact fraction, or the name of the first error.
+fn answer(source: &[u8]) -> Vec<u8> {
+    match parser::parse(source) {
+        Ok(parsed) => outcome(eval::eval(&parsed.nodes)),
+        Err(failure) => parse_error(failure.error),
+    }
+}
+
+/// The text that one source is shown as, units included, or the name of the first error.
+///
+/// A `to fraction`, `as fraction` or `in fraction` conversion is honoured, because that is what the
+/// command line does with [`Evaluated::fraction`]; every other source keeps the decimal text.
+fn shown(source: &[u8]) -> Vec<u8> {
+    match parser::parse(source) {
+        Ok(parsed) => match eval::eval(&parsed.nodes) {
+            Ok(evaluated) => match format::quantity_text_with(&evaluated.value, evaluated.fraction) {
+                Ok(text) => text,
+                Err(error) => unit_error(error),
+            },
+            Err(error) => eval_error(error),
+        },
+        Err(failure) => parse_error(failure.error),
+    }
+}
+
+/// A chain of prefix signs before `1`.
+fn prefix_chain(count: usize) -> Vec<u8> {
+    let mut out = repeated(b'-', count);
+    out.push(b'1');
+    out
+}
+
+/// `depth` nested parentheses around `1`.
+fn parenthesized(depth: usize) -> Vec<u8> {
+    let mut out = repeated(b'(', depth);
+    out.push(b'1');
+    let close = repeated(b')', depth);
+    out.extend_from_slice(&close);
+    out
+}
+
+/// `1` followed by `links` repetitions of `^1`.
+fn power_chain(links: usize) -> Vec<u8> {
+    let mut out = bytes(b"1");
+    let mut index = 0usize;
+    while index < links {
+        out.extend_from_slice(b"^1");
+        index += 1;
+    }
+    out
+}
+
+// ------------------------------------------------------------------------------------------------
+// Tokens and spans
+
+#[test]
+fn tokens_carry_byte_spans() {
+    let tokens = match lexer::lex(b"1 + 22") {
+        Ok(tokens) => tokens,
+        Err(_) => {
+            assert!(false);
+            Vec::new()
+        }
+    };
+    assert!(tokens.len() == 3);
+    assert!(tokens[0].kind == TokenKind::Number);
+    assert!(tokens[0].span.start == 0 && tokens[0].span.end == 1);
+    assert!(tokens[1].kind == TokenKind::Plus);
+    assert!(tokens[1].span.start == 2 && tokens[1].span.end == 3);
+    assert!(tokens[2].kind == TokenKind::Number);
+    assert!(tokens[2].span.start == 4 && tokens[2].span.end == 6);
+}
+
+#[test]
+fn the_longest_operator_wins() {
+    let stars = match lexer::lex(b"2**3") {
+        Ok(tokens) => tokens,
+        Err(_) => {
+            assert!(false);
+            Vec::new()
+        }
+    };
+    assert!(stars.len() == 3);
+    assert!(stars[1].kind == TokenKind::StarStar);
+    let one = match lexer::lex(b"2*3") {
+        Ok(tokens) => tokens,
+        Err(_) => {
+            assert!(false);
+            Vec::new()
+        }
+    };
+    assert!(one[1].kind == TokenKind::Star);
+}
+
+#[test]
+fn keywords_need_a_whole_identifier() {
+    let tokens = match lexer::lex(b"1 inside") {
+        Ok(tokens) => tokens,
+        Err(_) => {
+            assert!(false);
+            Vec::new()
+        }
+    };
+    assert!(tokens.len() == 2);
+    assert!(tokens[1].kind == TokenKind::Ident);
+    let conversion = match lexer::lex(b"1 in cm") {
+        Ok(tokens) => tokens,
+        Err(_) => {
+            assert!(false);
+            Vec::new()
+        }
+    };
+    assert!(conversion[1].kind == TokenKind::In);
+}
+
+#[test]
+fn non_ascii_is_refused() {
+    match lexer::lex(b"1 + \xff") {
+        Ok(_) => assert!(false),
+        Err(failure) => assert!(failure.error == LexError::NonAscii && failure.span.start == 4),
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// The grammar and exact numeric answers
+
+#[test]
+fn precedence_and_associativity() {
+    assert!(answer(b"1 + 2 * 3") == bytes(b"7"));
+    assert!(answer(b"(1 + 2) * 3") == bytes(b"9"));
+    assert!(answer(b"8/4/2") == bytes(b"1"));
+    assert!(answer(b"8/(4/2)") == bytes(b"4"));
+    assert!(answer(b"1+2-3") == bytes(b"0"));
+    assert!(answer(b"1-2-3") == bytes(b"-4"));
+    assert!(answer(b"2*3^2") == bytes(b"18"));
+    assert!(answer(b"2^2*3") == bytes(b"12"));
+    assert!(answer(b"-2^2*3") == bytes(b"-12"));
+    assert!(answer(b"8/2^2") == bytes(b"2"));
+    assert!(answer(b"2^2/8") == bytes(b"1/2"));
+    assert!(answer(b"2*-3^2") == bytes(b"-18"));
+    assert!(answer(b"-2*3") == bytes(b"-6"));
+    assert!(answer(b"2/-3") == bytes(b"-2/3"));
+    assert!(answer(b"1+-2") == bytes(b"-1"));
+    assert!(answer(b"1--2") == bytes(b"3"));
+    assert!(answer(b"+7") == bytes(b"7"));
+    assert!(answer(b"--7") == bytes(b"7"));
+    assert!(answer(b"2*-3") == bytes(b"-6"));
+}
+
+#[test]
+fn powers_are_right_associative_and_signed() {
+    assert!(answer(b"-2^2") == bytes(b"-4"));
+    assert!(answer(b"(-2)^2") == bytes(b"4"));
+    assert!(answer(b"2^-3") == bytes(b"1/8"));
+    assert!(answer(b"2**-3") == bytes(b"1/8"));
+    assert!(answer(b"2^3^2") == bytes(b"512"));
+    assert!(answer(b"2^2^3") == bytes(b"256"));
+    assert!(answer(b"2**3**2") == bytes(b"512"));
+    assert!(answer(b"2^-2^2") == bytes(b"1/16"));
+    assert!(answer(b"-2^-2") == bytes(b"-1/4"));
+    assert!(answer(b"(-2)^-3") == bytes(b"-1/8"));
+    assert!(answer(b"2^-3*4") == bytes(b"1/2"));
+    assert!(answer(b"2^+3") == bytes(b"8"));
+    assert!(answer(b"2^--3") == bytes(b"8"));
+    assert!(answer(b"2^0") == bytes(b"1"));
+    assert!(answer(b"2^(1+1)") == bytes(b"4"));
+}
+
+#[test]
+fn the_power_bound_is_exactly_32() {
+    assert!(answer(b"1^32") == bytes(b"1"));
+    assert!(answer(b"1^-32") == bytes(b"1"));
+    assert!(answer(b"1^33") == bytes(b"ExponentTooLarge"));
+    assert!(answer(b"1^-33") == bytes(b"ExponentTooLarge"));
+    assert!(answer(b"2^32") == bytes(b"4294967296"));
+    assert!(answer(b"2^-32") == bytes(b"1/4294967296"));
+    assert!(answer(b"4^32") == bytes(b"OutOfRange"));
+    assert!(answer(b"2^0.5") == bytes(b"NonIntegerExponent"));
+}
+
+#[test]
+fn common_exact_values() {
+    assert!(answer(b"0.1+0.2") == bytes(b"3/10"));
+    assert!(answer(b"1/3") == bytes(b"1/3"));
+    assert!(answer(b"1/3*3") == bytes(b"1"));
+    assert!(answer(b"10/4") == bytes(b"5/2"));
+    assert!(answer(b"1.5*2") == bytes(b"3"));
+    assert!(answer(b"1e-18") == bytes(b"1/1000000000000000000"));
+    assert!(answer(b"1e-18*1e18") == bytes(b"1"));
+    assert!(answer(b"0.000000000000000001*1000000000000000000") == bytes(b"1"));
+    assert!(answer(b"1/3+1/6") == bytes(b"1/2"));
+    assert!(answer(b"1/7*7") == bytes(b"1"));
+    assert!(answer(b"1e18+0") == bytes(b"1000000000000000000"));
+    // One above the canonical bound: the numeric core refuses it, unlike the arbitrary-precision oracle.
+    assert!(answer(b"1e18+1") == bytes(b"OutOfRange"));
+    assert!(answer(b"999999999999999999+1") == bytes(b"1000000000000000000"));
+    assert!(answer(b"1000000000000000000+1") == bytes(b"OutOfRange"));
+    assert!(answer(b"1/0") == bytes(b"ZeroDenominator"));
+    assert!(answer(b"0^0") == bytes(b"ZeroToTheZeroPower"));
+}
+
+// ------------------------------------------------------------------------------------------------
+// Complete consumption, balance and refusals
+
+#[test]
+fn the_whole_source_is_consumed() {
+    assert!(answer(b"1 2") == bytes(b"UnexpectedToken"));
+    assert!(answer(b"1+") == bytes(b"UnexpectedEnd"));
+    assert!(answer(b"") == bytes(b"EmptyExpression"));
+    assert!(answer(b"   \t\n") == bytes(b"EmptyExpression"));
+    // Only prefix signs is an expression with a missing operand, not an empty source.
+    assert!(answer(b"-") == bytes(b"UnexpectedEnd"));
+    assert!(answer(b"--") == bytes(b"UnexpectedEnd"));
+    assert!(answer(b"()") == bytes(b"UnexpectedToken"));
+    assert!(answer(b"2(3)") == bytes(b"UnexpectedToken"));
+    assert!(answer(b"(1+2") == bytes(b"UnbalancedParen"));
+    assert!(answer(b"1+2)") == bytes(b"UnbalancedParen"));
+    assert!(answer(b"5.") == bytes(b"BadNumber"));
+    assert!(answer(b"1e") == bytes(b"BadNumber"));
+    assert!(answer(b"1..2") == bytes(b"BadNumber"));
+    assert!(answer(b"1e19") == bytes(b"NumberOutOfRange"));
+}
+
+// ------------------------------------------------------------------------------------------------
+// Milestone 3: the units, their arithmetic and their conversions
+//
+// Each expected text is the Rust fend's own answer where the oracle accepts the input; the cases
+// that it refuses are marked candidate-only in `README.md`.
+
+#[test]
+fn the_scale_table_is_exact() {
+    assert!(shown(b"1 m") == bytes(b"1 m"));
+    assert!(shown(b"1 ft in m") == bytes(b"0.3048 m"));
+    assert!(shown(b"1 inch in cm") == bytes(b"2.54 cm"));
+    assert!(shown(b"1 km in m") == bytes(b"1000 m"));
+    assert!(shown(b"1 mm in m") == bytes(b"0.001 m"));
+    assert!(shown(b"1 g in kg") == bytes(b"0.001 kg"));
+    assert!(shown(b"1 kg in g") == bytes(b"1000 g"));
+    assert!(shown(b"1 min in s") == bytes(b"60 s"));
+    assert!(shown(b"1 h in s") == bytes(b"3600 s"));
+    assert!(shown(b"1 m in ft") == bytes(b"approx. 3.280839895 ft"));
+    assert!(shown(b"1 ft in inch") == bytes(b"12 inches"));
+}
+
+#[test]
+fn names_and_plurals_are_the_oracle_spellings() {
+    assert!(shown(b"1 meters") == bytes(b"1 meter"));
+    assert!(shown(b"1 metres") == bytes(b"1 metre"));
+    assert!(shown(b"1 centimetres") == bytes(b"1 centimetre"));
+    assert!(shown(b"1 kilometers") == bytes(b"1 kilometer"));
+    assert!(shown(b"1 millimeters") == bytes(b"1 millimeter"));
+    assert!(shown(b"1 inches") == bytes(b"1 inch"));
+    assert!(shown(b"2 inches") == bytes(b"2 inches"));
+    assert!(shown(b"1 feet") == bytes(b"1 foot"));
+    assert!(shown(b"1 grams") == bytes(b"1 gram"));
+    assert!(shown(b"1 kilograms") == bytes(b"1 kilogram"));
+    assert!(shown(b"2 sec") == bytes(b"2 secs"));
+    assert!(shown(b"1 minutes") == bytes(b"1 minute"));
+    assert!(shown(b"1 hours") == bytes(b"1 hour"));
+    assert!(shown(b"1 hrs") == bytes(b"1 hr"));
+    assert!(shown(b"0 inch") == bytes(b"0 inches"));
+    assert!(shown(b"-1 inch") == bytes(b"-1 inches"));
+    assert!(shown(b"1.0 inch") == bytes(b"1 inch"));
+}
+
+#[test]
+fn in_is_both_the_inch_symbol_and_the_keyword() {
+    // Candidate-only: the Rust fend answers `unexpected input found` for both of these.
+    assert!(shown(b"1 in") == bytes(b"1 inch"));
+    assert!(shown(b"1in") == bytes(b"1 inch"));
+    assert!(shown(b"1 m to in") == bytes(b"approx. 39.3700787402 inches"));
+    // `in` as a keyword, where the oracle accepts it.
+    assert!(shown(b"1 inch in cm") == bytes(b"2.54 cm"));
+    assert!(shown(b"1 m in cm") == bytes(b"100 cm"));
+    assert!(shown(b"2 in in cm") == bytes(b"5.08 cm"));
+    assert!(shown(b"1 in in cm") == bytes(b"2.54 cm"));
+    assert!(answer(b"1 m in") == bytes(b"EmptyConversionTarget"));
+    // A trailing `in` is the inch symbol, so this is a conversion to inches.
+    assert!(shown(b"1 m in in") == bytes(b"approx. 39.3700787402 inches"));
+}
+
+#[test]
+fn arithmetic_keeps_the_left_display() {
+    assert!(shown(b"2 m + 3 m") == bytes(b"5 m"));
+    assert!(shown(b"1 m + 1 cm") == bytes(b"1.01 m"));
+    assert!(shown(b"1 cm + 1 m") == bytes(b"101 cm"));
+    assert!(shown(b"1 min + 30 s") == bytes(b"1.5 mins"));
+    assert!(shown(b"1 hour - 1 min") == bytes(b"approx. 0.9833333333 hours"));
+    assert!(shown(b"1 m - 0") == bytes(b"1 m"));
+    assert!(shown(b"1 s - 0 m") == bytes(b"1 s"));
+    assert!(shown(b"0 m + 0") == bytes(b"0 m"));
+    assert!(shown(b"1 m + 0 s") == bytes(b"1 m"));
+    assert!(shown(b"2 hours in min") == bytes(b"120 mins"));
+}
+
+#[test]
+fn the_zero_exception_is_the_right_operand_only() {
+    assert!(answer(b"0 + 1 m") == bytes(b"IncompatibleUnits"));
+    assert!(answer(b"0 m - 1 s") == bytes(b"IncompatibleUnits"));
+    assert!(answer(b"1 m + 1 s") == bytes(b"IncompatibleUnits"));
+    assert!(shown(b"1 m + 0") == bytes(b"1 m"));
+}
+
+#[test]
+fn products_and_quotients_compose_display_and_dimension() {
+    assert!(shown(b"1m*1m") == bytes(b"1 m^2"));
+    assert!(shown(b"1 m * 1 m") == bytes(b"1 m^2"));
+    assert!(shown(b"1 cm * 1 cm") == bytes(b"1 cm^2"));
+    assert!(shown(b"1 m * 1 km") == bytes(b"1000 m^2"));
+    assert!(shown(b"1 m^2/m") == bytes(b"1 m"));
+    assert!(shown(b"1 m*s") == bytes(b"1 m s"));
+    assert!(shown(b"1m/1s") == bytes(b"1 m s"));
+    assert!(shown(b"1m/cm") == bytes(b"100"));
+    assert!(shown(b"1m/1cm") == bytes(b"0.01 m^2"));
+    assert!(shown(b"1/s") == bytes(b"1 s^-1"));
+    assert!(shown(b"1/s^2") == bytes(b"1 s^-2"));
+    assert!(shown(b"1 m/s") == bytes(b"1 m / s"));
+    assert!(shown(b"1m/s") == bytes(b"1 m / s"));
+    assert!(shown(b"1m/(1s)") == bytes(b"1 m / s"));
+    // `1 cm / 1 s` is the implicit shape `(1 cm / 1) * s`, which the oracle reads as `1 cm s`;
+    // the quotient needs the unit attached to the operand, as in `1 cm/s`.
+    assert!(shown(b"1 cm / 1 s") == bytes(b"1 cm s"));
+    assert!(shown(b"1 cm/s") == bytes(b"1 cm / s"));
+    assert!(shown(b"1 cm * 1 m") == bytes(b"100 cm^2"));
+    assert!(shown(b"1 kg * 1 m") == bytes(b"1 kg m"));
+    assert!(shown(b"1 m^2 * 1 m") == bytes(b"1 m^3"));
+    // A product of more than two names falls back to the SI base spelling, in mass-length-time
+    // order, where the oracle keeps the order it was written in.
+    assert!(shown(b"1 m*kg*s") == bytes(b"1 kg m s"));
+    assert!(shown(b"2 m*kg*s") == bytes(b"2 kg m s"));
+    assert!(shown(b"1 cm^2 * 1 s") == bytes(b"0.0001 m^2 s"));
+    assert!(shown(b"1/m * 1/s") == bytes(b"1 m^-1 s^-1"));
+    // The oracle names this derived unit `newton`; this milestone has no derived names, so it shows
+    // the SI base spelling instead.
+    assert!(shown(b"1 kg m/s^2") == bytes(b"1 kg m / s^2"));
+}
+
+#[test]
+fn conversions_change_only_the_display() {
+    assert!(shown(b"1 m to cm") == bytes(b"100 cm"));
+    assert!(shown(b"1 m/s to km/h") == bytes(b"3.6 km / h"));
+    assert!(shown(b"1 m^2 to cm^2") == bytes(b"10000 cm^2"));
+    assert!(shown(b"3 m^2 to cm^2") == bytes(b"30000 cm^2"));
+    assert!(shown(b"1 m^3 to cm^3") == bytes(b"1000000 cm^3"));
+    assert!(shown(b"2 m^3 to cm^3") == bytes(b"2000000 cm^3"));
+    assert!(shown(b"1 m^2 to cm*cm") == bytes(b"10000 cm cm"));
+    assert!(shown(b"1 m/s to m/min") == bytes(b"60 m / min"));
+    // A target may name factors from every dimension the table has, and they are printed in the order
+    // it wrote them. These are the oracle's own answers.
+    assert!(shown(b"1 m*s to cm*min") == bytes(b"approx. 1.6666666667 cm mins"));
+    assert!(shown(b"1 m*kg*s to cm*g*min") == bytes(b"approx. 1666.6666666667 cm g mins"));
+    assert!(shown(b"1 m*kg*s to g*cm*min") == bytes(b"approx. 1666.6666666667 g cm mins"));
+    assert!(shown(b"1 m*kg*s to mm*g*h") == bytes(b"approx. 277.7777777778 mm g h"));
+    assert!(shown(b"1 m/s^2 to km/h^2") == bytes(b"12960 km / h^2"));
+    assert!(shown(b"1 m*kg/s^2 to cm*g/min^2") == bytes(b"360000000 cm g / min^2"));
+    assert!(shown(b"1 m*kg/s to km*g/h") == bytes(b"3600 km g / h"));
+    assert!(shown(b"1 m^2*kg to cm*cm*g") == bytes(b"10000000 cm cm g"));
+    // A target factor with a negative exponent contributes its own powered scale, not one that is
+    // inverted twice after the product.
+    assert!(shown(b"1 m^-1 to cm^-1") == bytes(b"0.01 cm^-1"));
+    assert!(shown(b"1 m^-2 to cm^-2") == bytes(b"0.0001 cm^-2"));
+    assert!(shown(b"1 m^-1*kg to cm^-1*g") == bytes(b"10 g / cm"));
+    assert!(shown(b"1 m^2/s^2 to cm^2/min^2") == bytes(b"36000000 cm^2 / min^2"));
+    // A factor raised to zero is written as such rather than dropped.
+    assert!(shown(b"1 m to cm^0*m") == bytes(b"1 cm^0 m"));
+    // Only the last numerator factor takes the plural, which is where the oracle puts it too.
+    assert!(shown(b"1 ft*ft to inch*inch") == bytes(b"144 inch inches"));
+    assert!(shown(b"1 ft*s to inch*min") == bytes(b"0.2 inch mins"));
+    assert!(shown(b"90 s to min") == bytes(b"1.5 mins"));
+    assert!(shown(b"1 km/h") == bytes(b"1 km / h"));
+    assert!(shown(b"1 hr in hour") == bytes(b"1 hour"));
+    assert!(shown(b"0 m in cm") == bytes(b"0 cm"));
+}
+
+#[test]
+fn conversions_refuse_a_different_dimension() {
+    assert!(answer(b"1 m to cm^2") == bytes(b"IncompatibleUnits"));
+    assert!(answer(b"1 m to kg") == bytes(b"IncompatibleUnits"));
+    assert!(answer(b"1 m/s to m*h") == bytes(b"IncompatibleUnits"));
+    // A zero is checked like any other value: the display is not `unitless`.
+    assert!(answer(b"0 to m") == bytes(b"IncompatibleUnits"));
+}
+
+#[test]
+fn the_conversion_target_is_bounded() {
+    // A target of three factors is composed like any other, so it is refused only when its own
+    // dimension is not the value's: `cm cm cm` is a volume and `1 m` is a length.
+    assert!(answer(b"1 m to cm*cm*cm") == bytes(b"IncompatibleUnits"));
+    assert!(shown(b"1 m^3 to cm*cm*cm") == bytes(b"1000000 cm cm cm"));
+    assert!(answer(b"1 m to cm^33") == bytes(b"BadConversionTarget"));
+    assert!(answer(b"1 m to furlong") == bytes(b"UnknownUnit"));
+    assert!(answer(b"1 smoot") == bytes(b"UnknownUnit"));
+    assert!(shown(b"(1 m)^32") == bytes(b"1 m^32"));
+    assert!(answer(b"((1 m)^32)^32") == bytes(b"DimensionOutOfRange"));
+}
+
+#[test]
+fn a_dimensioned_exponent_is_refused() {
+    assert!(answer(b"2^(1 m)") == bytes(b"DimensionedExponent"));
+    assert!(answer(b"2^0.5") == bytes(b"NonIntegerExponent"));
+    assert!(answer(b"2^33") == bytes(b"ExponentTooLarge"));
+}
+
+#[test]
+fn attached_and_spaced_units_parse_alike() {
+    let attached = match parser::parse(b"3m") {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            assert!(false);
+            return;
+        }
+    };
+    let spaced = match parser::parse(b"3 m") {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            assert!(false);
+            return;
+        }
+    };
+    assert!(attached.nodes.len() == 3 && spaced.nodes.len() == 3);
+    match attached.nodes[1] {
+        Node::Unit { span, .. } => assert!(span.start == 1 && span.end == 2),
+        _ => assert!(false),
+    }
+    match spaced.nodes[1] {
+        Node::Unit { span, .. } => assert!(span.start == 2 && span.end == 3),
+        _ => assert!(false),
+    }
+}
+
+#[test]
+fn a_unit_suffix_never_squares_the_number() {
+    let parsed = match parser::parse(b"3 m^2") {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            assert!(false);
+            return;
+        }
+    };
+    // Postfix is `3 m 2 ^ *`: the power applies to `m`, and the unit product applies to both.
+    assert!(parsed.nodes.len() == 5);
+    match parsed.nodes[3] {
+        Node::Pow => {}
+        _ => assert!(false),
+    }
+    match parsed.nodes[4] {
+        Node::Mul => {}
+        _ => assert!(false),
+    }
+}
+
+#[test]
+fn conversion_targets_are_spans() {
+    let parsed = match parser::parse(b"1 m in cm") {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            assert!(false);
+            return;
+        }
+    };
+    match parsed.target {
+        Some(span) => assert!(span.start == 7 && span.end == 9),
+        None => assert!(false),
+    }
+    let attached = match parser::parse(b"1kg to g") {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            assert!(false);
+            return;
+        }
+    };
+    match attached.target {
+        Some(span) => assert!(span.start == 7 && span.end == 8),
+        None => assert!(false),
+    }
+    let rate = match parser::parse(b"1 m/s to km/h") {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            assert!(false);
+            return;
+        }
+    };
+    match rate.target {
+        Some(span) => assert!(span.start == 9 && span.end == 13),
+        None => assert!(false),
+    }
+}
+
+#[test]
+fn conversion_target_nesting_is_bounded() {
+    let mut at_cap = bytes(b"1 m to ");
+    at_cap.extend_from_slice(&repeated(b'(', 64));
+    at_cap.push(b'c');
+    at_cap.push(b'm');
+    at_cap.extend_from_slice(&repeated(b')', 64));
+    assert!(shown(&at_cap) == bytes(b"100 cm"));
+    let mut over = bytes(b"1 m to ");
+    over.extend_from_slice(&repeated(b'(', 65));
+    over.push(b'c');
+    over.push(b'm');
+    over.extend_from_slice(&repeated(b')', 65));
+    assert!(answer(&over) == bytes(b"NestingTooDeep"));
+}
+
+#[test]
+fn conversions_can_chain() {
+    let parsed = match parser::parse(b"1 m in cm in mm") {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            assert!(false);
+            return;
+        }
+    };
+    // `1 m`, then one multiplication, then two postfix conversions.
+    assert!(parsed.nodes.len() == 5);
+    let mut conversions = 0usize;
+    for node in &parsed.nodes {
+        match node {
+            Node::Convert { .. } => conversions += 1,
+            _ => {}
+        }
+    }
+    assert!(conversions == 2);
+    match parsed.target {
+        Some(span) => assert!(span.start == 13 && span.end == 15),
+        None => assert!(false),
+    }
+    assert!(shown(b"1 m in cm in mm") == bytes(b"1000 mm"));
+    assert!(answer(b"1 in cm in mm") == bytes(b"IncompatibleUnits"));
+    assert!(answer(b"1 m in cm in") == bytes(b"EmptyConversionTarget"));
+}
+
+#[test]
+fn conversions_inside_parentheses() {
+    assert!(shown(b"(1 m to cm)") == bytes(b"100 cm"));
+    assert!(shown(b"(1 m to cm) + 1 cm") == bytes(b"101 cm"));
+    assert!(shown(b"(1 m to cm) to mm") == bytes(b"1000 mm"));
+    // The conversion applies to the complete expression up to the nearest `(`, not to the whole
+    // source.
+    assert!(shown(b"(1 m + 2 m to cm)") == bytes(b"300 cm"));
+    assert!(shown(b"(1 m + 2 m to cm) + 1 cm") == bytes(b"301 cm"));
+    assert!(shown(b"(1 m to cm to mm)") == bytes(b"1000 mm"));
+    assert!(shown(b"((1 m to cm))") == bytes(b"100 cm"));
+    assert!(shown(b"(1 m to (cm))") == bytes(b"100 cm"));
+    // A conversion is postfix, so the value it answers takes part in the outer arithmetic.
+    assert!(shown(b"(1 m to cm)*2") == bytes(b"200 cm"));
+    assert!(shown(b"2*(1 m to cm)") == bytes(b"200 cm"));
+    assert!(shown(b"(1 m to cm)^2") == bytes(b"10000 cm^2"));
+    assert!(shown(b"-(1 m to cm)") == bytes(b"-100 cm"));
+    // A target consumes the rest of its current expression scope: up to the `)` that closes the
+    // expression it stands in, or up to another conversion at that depth. At the top level there is
+    // no enclosing `)`, so arithmetic after the target is part of the target and refused. The oracle
+    // converts and then adds, so both of these are `101 cm` there; only the doubly parenthesized
+    // spelling is `101 cm` here. README records the difference, and this is the test that pins it.
+    assert!(answer(b"1 m to cm + 1 cm") == bytes(b"BadConversionTarget"));
+    assert!(answer(b"(1 m to cm + 1 cm)") == bytes(b"BadConversionTarget"));
+    assert!(shown(b"((1 m to cm) + 1 cm)") == bytes(b"101 cm"));
+}
+
+#[test]
+fn fraction_formatting_belongs_to_the_value() {
+    // The left operand's choice wins, exactly as its display does.
+    assert!(shown(b"(1/3 to fraction) + 1") == bytes(b"4/3"));
+    assert!(shown(b"1 + (1/3 to fraction)") == bytes(b"approx. 1.3333333333"));
+    assert!(shown(b"(1/3 to fraction) * 3") == bytes(b"1"));
+    assert!(shown(b"(1/3 to fraction) * 2") == bytes(b"2/3"));
+    assert!(shown(b"2 * (1/3 to fraction)") == bytes(b"approx. 0.6666666667"));
+    assert!(shown(b"(1/3 to fraction) - 1") == bytes(b"-2/3"));
+    assert!(shown(b"(1/3 to fraction)^2") == bytes(b"1/9"));
+    assert!(shown(b"-(1/3 to fraction)") == bytes(b"-1/3"));
+    // A later conversion keeps the chosen text, including one that brings a unit.
+    assert!(shown(b"(1/3 m to fraction) to cm") == bytes(b"100/3 cm"));
+    assert!(shown(b"(1/3 to fraction) to fraction") == bytes(b"1/3"));
+}
+
+#[test]
+fn a_computed_zero_power_has_no_unit() {
+    assert!(shown(b"m^0") == bytes(b"1"));
+    assert!(shown(b"1 m^0") == bytes(b"1"));
+    assert!(shown(b"(2 m/s)^0") == bytes(b"1"));
+    // A display that a conversion named is not computed, so it keeps its `^0` factors.
+    assert!(shown(b"1 to cm^0") == bytes(b"1 cm^0"));
+    assert!(shown(b"(1 m to cm)^0") == bytes(b"1 cm^0"));
+    assert!(shown(b"(1 m^2 to cm*cm)^0") == bytes(b"1 cm^0 cm^0"));
+    // Zero to the power of zero stays the numeric core's typed error.
+    assert!(answer(b"0^0") == bytes(b"ZeroToTheZeroPower"));
+}
+
+#[test]
+fn a_compound_target_scale_cancels_before_the_bound() {
+    // `(km*mm)^7` has scale one, and that answer must not be lost to a staged `1000^7`.
+    assert!(shown(b"1 m^14 to (km*mm)^7") == bytes(b"1 km^7 mm^7"));
+    // The same cancellation at the exponent bound: `m^32` over `m^32` is scale one.
+    assert!(shown(b"1 to m^32/m^32") == bytes(b"1 m^32 / m^32"));
+    // A value that is out of range before the conversion still is.
+    assert!(answer(b"1e18 km to km") == bytes(b"OutOfRange"));
+    assert!(answer(b"1e-18 cm to cm") == bytes(b"OutOfRange"));
+}
+
+#[test]
+fn a_converted_display_composes_through_products_and_quotients() {
+    // A display that a conversion named is what the answer is written in, so a product or a quotient
+    // composes the two displays instead of choosing one. Every answer here is the pinned oracle's.
+    assert!(shown(b"(1 m to cm)*(1 m to cm)") == bytes(b"10000 cm cm"));
+    assert!(shown(b"(1 m to cm)*(1 m to mm)") == bytes(b"100000 cm mm"));
+    assert!(shown(b"(1 m to cm)/(1 m to cm)") == bytes(b"1 cm / cm"));
+    assert!(shown(b"(1 m to cm)/(1 m to mm)") == bytes(b"0.1 cm / mm"));
+    assert!(shown(b"(1 m to cm)/(1 m)") == bytes(b"100 cm / m"));
+    // Only the left operand's display wins: a computed left display keeps the arithmetic's spelling,
+    // so this quotient is a plain number.
+    assert!(shown(b"(1 m)/(1 m to cm)") == bytes(b"1"));
+    // A composed display keeps its zero exponents when it is raised to a power.
+    assert!(shown(b"((1 m to cm)*(1 m to mm))^0") == bytes(b"1 cm^0 mm^0"));
+    assert!(shown(b"((1 m to cm)/(1 m to cm))^0") == bytes(b"1 cm^0 cm^0"));
+    assert!(shown(b"((1 m to cm)/(1 m to cm))^2") == bytes(b"1 cm^2 / cm^2"));
+    // A product of computed displays is unchanged: `1 m * 1 m` is one squared name.
+    assert!(shown(b"1 m * 1 m") == bytes(b"1 m^2"));
+    assert!(shown(b"1m/(1cm)") == bytes(b"100"));
+    // A `Base` operand has no factor list to compose, so the product falls back to the base
+    // spelling. The oracle answers `100 cm m^2 s^2`; README records that divergence.
+    assert!(shown(b"(1 m to cm)*(1 m^2 * 1 s^2)") == bytes(b"1 m^3 s^2"));
+}
+
+#[test]
+fn a_target_dimension_bound_is_order_sensitive() {
+    // The target's dimension accumulates in the order the factors were written, so the intermediate
+    // `m^33` is refused even though the four factors cancel.
+    assert!(shown(b"1 to m^32*m/m^32/m") == bytes(b"DimensionOutOfRange"));
+    // Reordered, every intermediate stays inside the bound and the four factors still cancel. The
+    // oracle writes this display flat (`1 m^32 m m^-32 m^-1`); README records that divergence.
+    assert!(shown(b"1 to m^32/m^32*m/m") == bytes(b"1 m^32 m / m^32 m"));
+}
+
+#[test]
+fn fraction_is_a_formatting_target() {
+    // The value is unchanged; only the magnitude's text is the exact fraction.
+    assert!(shown(b"1/3 to fraction") == bytes(b"1/3"));
+    assert!(shown(b"-7/3 to fraction") == bytes(b"-7/3"));
+    assert!(shown(b"3 to fraction") == bytes(b"3"));
+    assert!(shown(b"2/4 to fraction") == bytes(b"1/2"));
+    assert!(shown(b"1.5 to fraction") == bytes(b"3/2"));
+    assert!(shown(b"1/8 to fraction") == bytes(b"1/8"));
+    assert!(shown(b"0 to fraction") == bytes(b"0"));
+    assert!(shown(b"-0 to fraction") == bytes(b"0"));
+    // `as` and `in` are the same conversion operator.
+    assert!(shown(b"1/3 as fraction") == bytes(b"1/3"));
+    assert!(shown(b"1/3 in fraction") == bytes(b"1/3"));
+    // The display is kept, and the chosen text survives a later conversion, which is what the oracle
+    // does for both orders.
+    assert!(shown(b"1/3 m to fraction") == bytes(b"1/3 m"));
+    assert!(shown(b"1/3 m to cm to fraction") == bytes(b"100/3 cm"));
+    assert!(shown(b"1/3 m to fraction to cm") == bytes(b"100/3 cm"));
+    assert!(shown(b"1/3 + 1/3 to fraction") == bytes(b"2/3"));
+    assert!(shown(b"1/3 to fraction to fraction") == bytes(b"1/3"));
+    // Without a formatting target the text is the decimal one.
+    assert!(shown(b"1/3") == bytes(b"approx. 0.3333333333"));
+}
+
+#[test]
+fn fraction_is_a_postfix_node_and_a_span() {
+    let parsed = match parser::parse(b"1/3 to fraction") {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            assert!(false);
+            return;
+        }
+    };
+    // `1`, `3`, the division, then the formatting conversion, which leaves the value alone.
+    assert!(parsed.nodes.len() == 4);
+    match parsed.nodes[3] {
+        Node::Fraction => {}
+        _ => assert!(false),
+    }
+    match eval::eval(&parsed.nodes) {
+        Ok(evaluated) => assert!(evaluated.fraction),
+        Err(_) => assert!(false),
+    }
+    match parsed.target {
+        Some(span) => assert!(span.start == 7 && span.end == 15),
+        None => assert!(false),
+    }
+    let unit_target = match parser::parse(b"1 m to cm") {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            assert!(false);
+            return;
+        }
+    };
+    match eval::eval(&unit_target.nodes) {
+        Ok(evaluated) => assert!(!evaluated.fraction),
+        Err(_) => assert!(false),
+    }
+    // `fraction` is not a unit: a longer target that starts with the word is refused as an unknown
+    // identifier rather than read as a display.
+    assert!(answer(b"1 m to fraction*m") == bytes(b"UnknownUnit"));
+    assert!(shown(b"1 m to fraction") == bytes(b"1 m"));
+}
+
+#[test]
+fn conversion_targets_are_checked() {
+    assert!(answer(b"1 m to") == bytes(b"EmptyConversionTarget"));
+    assert!(answer(b"1 m to cm extra") == bytes(b"BadConversionTarget"));
+    assert!(answer(b"1 m to cm^2.5") == bytes(b"BadConversionTarget"));
+    assert!(answer(b"1 m in cm + 2") == bytes(b"BadConversionTarget"));
+    // A `)` with no `(` in the target closes the expression, so the target is just `cm` and the
+    // stray `)` is the unbalanced one.
+    assert!(answer(b"1 m to cm)") == bytes(b"UnbalancedParen"));
+    assert!(answer(b"1 m to cm^2") == bytes(b"IncompatibleUnits"));
+    assert!(answer(b"1 m to cm*cm*cm") == bytes(b"IncompatibleUnits"));
+}
+
+// ------------------------------------------------------------------------------------------------
+// The exact caps
+
+#[test]
+fn the_source_cap_is_16_kib() {
+    let mut at_cap = repeated(b' ', 16 * 1024 - 1);
+    at_cap.push(b'1');
+    assert!(at_cap.len() == 16 * 1024);
+    assert!(answer(&at_cap) == bytes(b"1"));
+    let mut over = repeated(b' ', 16 * 1024);
+    over.push(b'1');
+    assert!(over.len() == 16 * 1024 + 1);
+    assert!(answer(&over) == bytes(b"SourceTooLong"));
+}
+
+#[test]
+fn the_token_cap_is_1024() {
+    // 1023 signs and one literal are exactly 1024 tokens, and the odd count leaves `-1`.
+    assert!(answer(&prefix_chain(1023)) == bytes(b"-1"));
+    assert!(answer(&prefix_chain(1024)) == bytes(b"TooManyTokens"));
+}
+
+#[test]
+fn the_prefix_cap_is_1023() {
+    // 1024 signs with no operand stay inside the token cap and hit the independent sign cap.
+    assert!(answer(&repeated(b'-', 1024)) == bytes(b"PrefixChainTooLong"));
+}
+
+#[test]
+fn the_parenthesis_cap_is_64() {
+    assert!(answer(&parenthesized(64)) == bytes(b"1"));
+    assert!(answer(&parenthesized(65)) == bytes(b"NestingTooDeep"));
+}
+
+#[test]
+fn the_power_chain_cap_is_511_links() {
+    assert!(answer(&power_chain(511)) == bytes(b"1"));
+    assert!(answer(&power_chain(512)) == bytes(b"TooManyTokens"));
+    // A trailing caret keeps the token count at 1024 and hits the independent link cap.
+    let mut links = power_chain(511);
+    links.push(b'^');
+    assert!(answer(&links) == bytes(b"PowerChainTooLong"));
+}
+
+#[test]
+fn long_prefix_and_power_chains_do_not_use_the_call_stack() {
+    // These are the longest chains that the token cap permits; the evaluator walks a flat slice.
+    assert!(answer(&prefix_chain(1023)) == bytes(b"-1"));
+    assert!(answer(&power_chain(511)) == bytes(b"1"));
+}

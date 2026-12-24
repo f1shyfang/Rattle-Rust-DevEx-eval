@@ -1,0 +1,293 @@
+#![dialect(Rattle)]
+
+//! The exact value of a fend number: a canonical fraction.
+//!
+//! A value is a sign flag, a magnitude and a positive denominator. The magnitude and the denominator
+//! are each at most `LIMIT`, and the sign flag is set only when the magnitude is not zero, so zero has
+//! exactly one spelling. `from_parts` divides both parts by their greatest common divisor, so equal
+//! values have equal fields; every other function here goes through it, and the last two sections of
+//! `README.md` say what is proved about that and what is only tested.
+//!
+//! Nothing is ever a float, and no arithmetic wraps: an operation either answers a value inside the
+//! range or an error of type `NumError`.
+//!
+//! The largest intermediate that an operation forms is below `LIMIT * LIMIT = 10^36`, which fits a
+//! `u128` (whose maximum is about `3.4 * 10^38`), and `add` needs one more `LIMIT`: `2 * 10^36`.
+
+// A contract cannot name a type that the file declares, so the clauses below that speak of the value
+// they answer bind one as `Num`: the crate's own type, as `specs/` sees it.
+ghost { from Rattle.fend.types use number-Num as Num };
+
+/// The largest magnitude or denominator that a canonical value holds: `10^18`.
+pub const LIMIT: u128 = 1_000_000_000_000_000_000;
+
+/// The largest exponent magnitude that `Num::pow` takes.
+pub const POW_LIMIT: u32 = 32;
+
+/// What can go wrong while a value is made or combined, as a value, not a panic.
+#[derive(Copy, Clone, Drop)]
+pub enum NumError {
+    /// A denominator was zero.
+    ZeroDenominator,
+    /// A canonical form would hold a magnitude or a denominator above `LIMIT`.
+    OutOfRange,
+    /// An exponent's magnitude was above `POW_LIMIT`.
+    ExponentTooLarge,
+    /// A zero base was raised to a negative power, and zero has no inverse.
+    ZeroBaseNegativePower,
+    /// A zero base was raised to the power zero: fend keeps this undefined rather than one.
+    ZeroToTheZeroPower,
+    /// A literal held no digits.
+    EmptyLiteral,
+    /// A literal held a byte that no literal holds here: see `parse`.
+    BadLiteral,
+}
+
+/// Whether a magnitude is within the canonical bound.
+#[total]
+pub fn fits(x: u128) -> bool
+    ensures { result ≡ specs.fits x }
+{
+    x <= LIMIT
+}
+
+/// The exact value of a fend number: a sign, a magnitude and a positive denominator.
+///
+/// Its invariant says that each part is within `LIMIT` and that the denominator is at least one, so
+/// the products that combine two values stay below `10^36` and no divisor is ever zero.
+#[derive(Copy, Clone, Drop)]
+pub struct Num {
+    neg: bool,
+    mag: u128,
+    den: u128,
+    ghost mag_bounded: { specs.bounded mag },
+    ghost den_bounded: { specs.bounded den },
+    ghost den_positive: { specs.positive den },
+}
+
+impl Num {
+    /// The value zero: not negative, a zero magnitude and a denominator of one.
+    #[total]
+    pub fn zero() -> Num {
+        Num { neg: false, mag: 0, den: 1 }
+    }
+
+    /// A whole number, if it fits the bound.
+    #[total]
+    pub fn from_int(value: u128) -> Result<Num, NumError> {
+        if value > LIMIT {
+            return Err(NumError::OutOfRange);
+        }
+        Ok(Num { neg: false, mag: value, den: 1 })
+    }
+
+    /// The canonical value `negative ? -(mag / den) : mag / den`.
+    ///
+    /// Both parts are divided by their greatest common divisor, a zero magnitude is made positive,
+    /// and a part above `LIMIT` is `OutOfRange` rather than a bigger value. A value that is not
+    /// representable as a canonical fraction is an error, so a caller holds a bound on every field.
+    ///
+    /// The division is by `gcd` of the parts that were given, and `gcd` answers
+    /// `native.Gcd.gcd a b`, so a value that comes out is the one that went in with that divisor
+    /// cancelled from both halves: its parts are the arguments over their gcd, they have no common
+    /// factor above one, and `value.mag * den ≡ mag * value.den` says that it is the same fraction.
+    /// That is the fact that the arithmetic reuses: equal values have equal fields, reduction keeps
+    /// the value, and no later operation has to cancel anything.
+    #[total]
+    pub fn from_parts(negative: bool, mag: u128, den: u128) -> Result<Num, NumError>
+        ensures { den ≡ 0 → result ≡ Err types.ZeroDenominator }
+        ensures { (value : Num) → result ≡ Ok value → value.mag ≡ mag / specs.gcd_of mag den }
+        ensures { (value : Num) → result ≡ Ok value → value.den ≡ den / specs.gcd_of mag den }
+        ensures { (value : Num) → result ≡ Ok value → specs.coprime value.mag value.den }
+        ensures {
+            (value : Num) → result ≡ Ok value → value.mag * den ≡ mag * value.den
+        }
+    {
+        if den == 0 {
+            return Err(NumError::ZeroDenominator);
+        }
+        let g = gcd(mag, den);
+        // `den` is not zero, and `gcd` is zero only for the pair `(0, 0)`, so this divisor is not
+        // zero either and the division below is defined.
+        let m = mag / g;
+        let d = den / g;
+        // Dividing by a divisor that is no larger than the dividend keeps a nonzero part nonzero.
+        if d == 0 {
+            return Err(NumError::OutOfRange);
+        }
+        if m > LIMIT {
+            return Err(NumError::OutOfRange);
+        }
+        if d > LIMIT {
+            return Err(NumError::OutOfRange);
+        }
+        Ok(Num { neg: negative && m != 0, mag: m, den: d })
+    }
+
+    /// Whether the value is zero.
+    #[total]
+    pub fn is_zero(self) -> bool
+        ensures { result ≡ specs.is_zero self.mag }
+    {
+        self.mag == 0
+    }
+
+    /// Whether the value is below zero. A zero is not negative.
+    #[total]
+    pub fn is_negative(self) -> bool {
+        self.neg
+    }
+
+    /// The magnitude of the numerator.
+    #[total]
+    pub fn magnitude(self) -> u128
+        ensures { specs.bounded result }
+    {
+        self.mag
+    }
+
+    /// The denominator. It is always at least one.
+    #[total]
+    pub fn denominator(self) -> u128
+        ensures { specs.positive result }
+        ensures { specs.bounded result }
+    {
+        self.den
+    }
+
+    /// The three parts, in the order that they are stored.
+    #[total]
+    pub fn parts(self) -> (bool, u128, u128) {
+        (self.neg, self.mag, self.den)
+    }
+
+    /// The value with the other sign. Zero stays positive, so it keeps its one spelling.
+    #[total]
+    pub fn negate(self) -> Num
+        ensures { result.mag ≡ self.mag }
+        ensures { result.den ≡ self.den }
+        ensures { result.neg ≡ true → self.neg ≡ false }
+    {
+        Num { neg: !self.neg && self.mag != 0, mag: self.mag, den: self.den }
+    }
+
+    /// `self + other`, if its canonical form fits.
+    ///
+    /// `a/b + c/d` is `(a*d + c*b) / (b*d)`. Each product is below `10^36`, and the sum of the two is
+    /// below `2 * 10^36`, so nothing here leaves a `u128`; a result outside `LIMIT` is `OutOfRange`.
+    #[total]
+    pub fn add(self, other: Num) -> Result<Num, NumError> {
+        let left = self.mag * other.den;
+        let right = other.mag * self.den;
+        let bottom = self.den * other.den;
+        if self.neg == other.neg {
+            let top = left + right;
+            return Num::from_parts(self.neg, top, bottom);
+        }
+        if left > right {
+            return Num::from_parts(self.neg, left - right, bottom);
+        }
+        if right > left {
+            return Num::from_parts(other.neg, right - left, bottom);
+        }
+        Ok(Num::zero())
+    }
+
+    /// `self - other`, if its canonical form fits.
+    #[total]
+    pub fn sub(self, other: Num) -> Result<Num, NumError> {
+        self.add(other.negate())
+    }
+
+    /// `self * other`, if its canonical form fits.
+    #[total]
+    pub fn mul(self, other: Num) -> Result<Num, NumError> {
+        let top = self.mag * other.mag;
+        let bottom = self.den * other.den;
+        Num::from_parts(self.neg != other.neg, top, bottom)
+    }
+
+    /// `self / other`, if `other` is not zero and the canonical form fits.
+    ///
+    /// A zero divisor is `ZeroDenominator`: the check comes before any exchange of parts, so a
+    /// caller that `match`es on the error knows that the divisor was zero.
+    #[total]
+    pub fn div(self, other: Num) -> Result<Num, NumError>
+        ensures { other.mag ≡ 0 → result ≡ Err types.ZeroDenominator }
+    {
+        if other.mag == 0 {
+            return Err(NumError::ZeroDenominator);
+        }
+        let top = self.mag * other.den;
+        let bottom = self.den * other.mag;
+        Num::from_parts(self.neg != other.neg, top, bottom)
+    }
+
+    /// `self ^ (negative ? -magnitude : magnitude)`, with `magnitude` at most `POW_LIMIT`.
+    ///
+    /// A negative exponent inverts the base first, so a zero base is `ZeroBaseNegativePower`. Each
+    /// step multiplies two parts that are at most `LIMIT`, so a part that would pass `LIMIT` is
+    /// `OutOfRange` before it can leave a `u128`.
+    #[total]
+    pub fn pow(self, negative: bool, magnitude: u32) -> Result<Num, NumError>
+        ensures { magnitude > specs.pow_limit → result ≡ Err types.ExponentTooLarge }
+    {
+        if magnitude > POW_LIMIT {
+            return Err(NumError::ExponentTooLarge);
+        }
+        if magnitude == 0 && self.mag == 0 {
+            return Err(NumError::ZeroToTheZeroPower);
+        }
+        let mut base_mag = self.mag;
+        let mut base_den = self.den;
+        if negative {
+            if self.mag == 0 {
+                return Err(NumError::ZeroBaseNegativePower);
+            }
+            base_mag = self.den;
+            base_den = self.mag;
+        }
+        let mut mag = 1u128;
+        let mut den = 1u128;
+        for step in 0..POW_LIMIT {
+            if step >= magnitude {
+                break;
+            }
+            // Both factors are at most `LIMIT`, so the product is below `10^36`; checking them here
+            // is what keeps the next step's factors inside the bound.
+            if mag > LIMIT || base_mag > LIMIT {
+                return Err(NumError::OutOfRange);
+            }
+            if den > LIMIT || base_den > LIMIT {
+                return Err(NumError::OutOfRange);
+            }
+            mag = mag * base_mag;
+            den = den * base_den;
+        }
+        // `(-x)^k` is negative exactly when `x` is negative and `k` is odd.
+        let negative_result = self.neg && magnitude % 2 != 0;
+        Num::from_parts(negative_result, mag, den)
+    }
+}
+
+/// The greatest common divisor of two magnitudes, by Euclid's algorithm.
+///
+/// It is `native.Gcd.gcd`, and it is zero only when both arguments are zero: the divisor of `%` is
+/// `y`, which the loop's condition keeps above zero, so a pair that is not `(0, 0)` never becomes
+/// one. That is what `from_parts` needs, since a divisor of zero would leave the parts of a value
+/// undefined, and the loop's invariant carries `native.Gcd.gcd now.x now.y ≡ native.Gcd.gcd a b` so
+/// that the parts are divided by the gcd of the pair that they came from rather than of another.
+#[total]
+pub fn gcd(a: u128, b: u128) -> u128
+    ensures { result ≡ specs.gcd_of a b }
+    ensures { result ≡ 0 → ((a ≡ 0) × (b ≡ 0)) }
+{
+    let mut x = a;
+    let mut y = b;
+    while y != 0 {
+        let next = x % y;
+        x = y;
+        y = next;
+    }
+    x
+}

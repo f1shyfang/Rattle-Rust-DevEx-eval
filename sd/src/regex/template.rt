@@ -1,0 +1,395 @@
+#![dialect(Rattle)]
+
+//! The replacement: check it, unescape it, and read it once into the pieces a match expands.
+//!
+//! A `$` reference is either braced (`${2}`, `${name}`) or unbraced (`$2`, `$name`), the longest
+//! run of `[0-9A-Za-z_]`; `$$` is a literal `$`, and a `$` that starts neither is a literal `$`.
+//! A reference to a group the pattern does not have, or one that did not take part in the match,
+//! expands to nothing.
+//!
+//! Before any of that, an *unbraced* numbered reference that runs on into a word — `$1tail` — is
+//! refused, because an engine could read it as the group `1tail` or as the group `1` and the text
+//! `tail`. The refusal points at the reference and says both ways to write it. A braced reference
+//! is exact, so `${1tail}` is left alone: it names the group `1tail`, and expands to nothing
+//! because no pattern in this subset has a group by that name.
+//!
+//! `tokenize` is where a replacement stops being text: the unescaped bytes become the literal ones,
+//! and each reference becomes the number of the group it names, once. A reference no group answers
+//! to is dropped there, because it can only ever expand to nothing. `expand` then copies literals
+//! and captures for one match, and never looks at a `$` again, so a replacement cannot expand
+//! twice and the work of one match is the bytes it copies.
+
+use crate::regex::program::{
+    append_within, back, mul, step, sum, Caps, Program, MAX_OUTPUT, MAX_TEMPLATE, NOWHERE,
+};
+use crate::regex::vm::captured;
+
+/// A numbered reference that runs on into a word, so an engine could read it two ways.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct Ambiguous {
+    pub start: usize,
+    pub end: usize,
+    pub digits: usize,
+}
+
+/// An unsupported escape in the replacement: `\x` and `\u` are not unescaped by this build.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct BadEscape {
+    pub start: usize,
+    pub end: usize,
+    pub byte: u8,
+}
+
+/// The output limit was reached.
+pub const TEMPLATE_LIMIT: u8 = 1;
+
+/// Whether a byte may be part of an unbraced reference.
+#[total]
+fn cap_letter(byte: u8) -> bool {
+    (byte >= b'0' && byte <= b'9')
+        || (byte >= b'a' && byte <= b'z')
+        || (byte >= b'A' && byte <= b'Z')
+        || byte == b'_'
+}
+
+/// Whether a byte is an ASCII digit.
+#[total]
+fn digit(byte: u8) -> bool {
+    byte >= b'0' && byte <= b'9'
+}
+
+/// Where a reference starts and ends, where the text continues after it, and whether it was braced.
+#[derive(Clone, Copy)]
+struct Ref {
+    start: usize,
+    end: usize,
+    next: usize,
+    found: bool,
+    braced: bool,
+}
+
+/// Reads the reference at a `$`, if there is one.
+#[total]
+fn reference(text: &[u8], at: usize) -> Ref {
+    let none = Ref { start: at, end: at, next: step(at), found: false, braced: false };
+    let after = step(at);
+    let Some(&open) = text.get(after) else {
+        return none;
+    };
+    if open == b'{' {
+        let mut close = step(after);
+        let mut fuel = MAX_TEMPLATE;
+        'brace: loop {
+            let Some(&byte) = text.get(close) else {
+                return none;
+            };
+            if byte == b'}' {
+                break;
+            }
+            if fuel == 0 {
+                return none;
+            }
+            fuel -= 1;
+            close = step(close);
+        }
+        return Ref {
+            start: step(after),
+            end: close,
+            next: step(close),
+            found: true,
+            braced: true,
+        };
+    }
+    let mut end = after;
+    let mut fuel = MAX_TEMPLATE;
+    while fuel > 0 {
+        fuel -= 1;
+        match text.get(end) {
+            Some(&byte) if cap_letter(byte) => end = step(end),
+            _ => break,
+        }
+    }
+    if end == after {
+        return none;
+    }
+    Ref { start: after, end, next: end, found: true, braced: false }
+}
+
+/// Refuses an *unbraced* numbered reference that runs into a word, which an engine could read two
+/// ways: `$1tail` may be the group `1` and the text `tail`, or a name that starts with a digit. A
+/// braced reference is exact, so `${1tail}` is not ambiguous: it names the group `1tail`, which no
+/// pattern in this subset has, and therefore expands to nothing. The refusal points at the unbraced
+/// reference and says the braced spelling.
+#[total]
+pub fn validate(text: &[u8]) -> Result<(), Ambiguous> {
+    let mut at = 0;
+    let mut fuel = sum(text.len(), 1);
+    while at < text.len() {
+        if fuel == 0 {
+            return Ok(());
+        }
+        fuel -= 1;
+        let Some(&byte) = text.get(at) else {
+            return Ok(());
+        };
+        if byte != b'$' {
+            at += 1;
+            continue;
+        }
+        if text.get(step(at)) == Some(&b'$') {
+            at = sum(at, 2);
+            continue;
+        }
+        let found = reference(text, at);
+        if !found.found {
+            at += 1;
+            continue;
+        }
+        if let Some(name) = text.get(found.start..found.end) {
+            let leading = match name.first() {
+                Some(&first) => digit(first),
+                None => false,
+            };
+            if leading && !found.braced {
+                let mut k = 1;
+                while k < name.len() {
+                    let next = match name.get(k) {
+                        Some(&next) => next,
+                        None => break,
+                    };
+                    if !digit(next) {
+                        return Err(Ambiguous { start: found.start, end: found.end, digits: k });
+                    }
+                    k += 1;
+                }
+            }
+        }
+        at = found.next;
+    }
+    Ok(())
+}
+
+/// Unescapes the replacement: `\n`, `\r`, `\t`, `\\`, `\'` and `\"` become the bytes they name, a
+/// backslash before anything else is kept as it stands, and a `\x` or `\u` is refused rather than
+/// half-read.
+#[total]
+pub fn unescape(text: &[u8]) -> Result<Vec<u8>, BadEscape> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut at = 0;
+    let mut fuel = sum(text.len(), 1);
+    'walk: while at < text.len() {
+        if fuel == 0 {
+            break;
+        }
+        fuel -= 1;
+        let Some(&byte) = text.get(at) else {
+            break;
+        };
+        if byte != b'\\' {
+            out.push(byte);
+            at += 1;
+            continue;
+        }
+        let after = step(at);
+        let Some(&next) = text.get(after) else {
+            out.push(b'\\');
+            at += 1;
+            continue;
+        };
+        if next == b'x' || next == b'u' {
+            return Err(BadEscape { start: at, end: step(after), byte: next });
+        }
+        if next == b'n' {
+            out.push(b'\n');
+        } else if next == b'r' {
+            out.push(b'\r');
+        } else if next == b't' {
+            out.push(b'\t');
+        } else if next == b'\\' || next == b'\'' || next == b'"' {
+            out.push(next);
+        } else {
+            out.push(b'\\');
+            out.push(next);
+        }
+        at = step(after);
+    }
+    Ok(out)
+}
+
+/// Which group a reference names: its number when the name is all digits, and its name's group
+/// otherwise. A number too long to be a group, or a name the pattern does not have, names none.
+#[total]
+fn resolve(program: &Program, name: &[u8]) -> Option<usize> {
+    if name.is_empty() {
+        return None;
+    }
+    let all_digits = {
+        let mut k = 0;
+        let mut yes = true;
+        while k < name.len() {
+            match name.get(k) {
+                Some(&byte) if digit(byte) => {}
+                _ => yes = false,
+            }
+            k += 1;
+        }
+        yes
+    };
+    if all_digits {
+        if name.len() > 3 {
+            return None;
+        }
+        let mut value = 0usize;
+        let mut k = 0;
+        while k < name.len() {
+            let Some(&byte) = name.get(k) else {
+                break;
+            };
+            let wide = byte as usize;
+            value = sum(mul(value, 10), back(wide, 48));
+            k += 1;
+        }
+        return Some(value);
+    }
+    lookup(program.names.as_slice(), name)
+}
+
+/// The group a name is bound to, when the pattern has one.
+#[total]
+fn lookup(names: &[u8], name: &[u8]) -> Option<usize> {
+    let mut at = 0;
+    let mut fuel = sum(names.len(), 1);
+    while at < names.len() {
+        if fuel == 0 {
+            return None;
+        }
+        fuel -= 1;
+        let Some(&len) = names.get(at) else {
+            return None;
+        };
+        let len = len as usize;
+        let from = step(at);
+        let to = sum(from, len);
+        let group_at = to;
+        if let Some(existing) = names.get(from..to) {
+            if existing == name {
+                return match names.get(group_at) {
+                    Some(&group) => Some(group as usize),
+                    None => None,
+                };
+            }
+        }
+        at = sum(to, 1);
+    }
+    None
+}
+
+/// One piece of a read replacement: a span of its literal bytes, or the group whose capture stands
+/// there. A piece of literal bytes has `group` of `NOWHERE`.
+#[derive(Clone, Copy)]
+pub struct Piece {
+    pub start: usize,
+    pub end: usize,
+    pub group: usize,
+}
+
+/// A replacement read once: the literal bytes it copies, and the pieces it copies them for, in
+/// order. Expanding a match is a walk over `pieces` and copies only.
+#[derive(Drop)]
+pub struct Template {
+    pub text: Vec<u8>,
+    pub pieces: Vec<Piece>,
+}
+
+/// A replacement that stands for itself, which is what a fixed-string run has.
+#[total]
+pub fn empty() -> Template {
+    Template { text: Vec::new(), pieces: Vec::new() }
+}
+
+/// Reads an unescaped replacement into the pieces a match expands: each reference becomes the group
+/// it names, and a reference no group answers to is dropped, since it can only expand to nothing.
+/// The bytes before the first reference and after the last one are pieces of their own, so a
+/// replacement with no reference at all is one literal piece.
+#[total]
+pub fn tokenize(program: &Program, text: Vec<u8>) -> Template {
+    let mut literal: Vec<u8> = Vec::new();
+    let mut pieces: Vec<Piece> = Vec::new();
+    let mut run = 0;
+    let mut at = 0;
+    let mut fuel = sum(text.len(), 1);
+    while at < text.len() {
+        if fuel == 0 {
+            break;
+        }
+        fuel -= 1;
+        let Some(&byte) = text.get(at) else {
+            break;
+        };
+        if byte != b'$' {
+            literal.push(byte);
+            at += 1;
+            continue;
+        }
+        if text.get(step(at)) == Some(&b'$') {
+            literal.push(b'$');
+            at = sum(at, 2);
+            continue;
+        }
+        let found = reference(text.as_slice(), at);
+        if !found.found {
+            literal.push(b'$');
+            at = step(at);
+            continue;
+        }
+        pieces.push(Piece { start: run, end: literal.len(), group: NOWHERE });
+        run = literal.len();
+        if let Some(name) = text.get(found.start..found.end) {
+            if let Some(group) = resolve(program, name) {
+                pieces.push(Piece { start: run, end: run, group });
+            }
+        }
+        at = found.next;
+    }
+    pieces.push(Piece { start: run, end: literal.len(), group: NOWHERE });
+    Template { text: literal, pieces }
+}
+
+/// Appends the expansion of the replacement for one match: its literal pieces, and the bytes of
+/// each capture it names. Each append is checked against the output cap before it grows, so a unit
+/// that would pass the cap is refused with `TEMPLATE_LIMIT` and nothing more is written.
+#[total]
+pub fn expand(
+    template: &Template,
+    caps: &Caps,
+    unit: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<(), u8> {
+    let text = template.text.as_slice();
+    let mut k = 0;
+    while k < template.pieces.len() {
+        let Some(piece) = template.pieces.get(k) else {
+            break;
+        };
+        k += 1;
+        if piece.group == NOWHERE {
+            let Some(bytes) = text.get(piece.start..piece.end) else {
+                continue;
+            };
+            if !append_within(out, bytes, MAX_OUTPUT) {
+                return Err(TEMPLATE_LIMIT);
+            }
+        } else if let Some(bytes) = captured(unit, caps, piece.group) {
+            if !append_within(out, bytes, MAX_OUTPUT) {
+                return Err(TEMPLATE_LIMIT);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether a slot is unwritten, for the tests.
+#[total]
+pub fn unwritten(value: usize) -> bool {
+    value == NOWHERE
+}

@@ -1,0 +1,358 @@
+#![dialect(Rust)]
+
+//! The three commands, over one transport, one reader and one writer.
+//!
+//! # One transport
+//!
+//! `select`, `slice` and `count` all read through [`crate::csv_reader::Source`] and
+//! [`crate::csv_reader::Reader`]: a plain file, or standard input when the input is omitted or named
+//! `-`. Each command opens its input once, decodes one record at a time under the reader's caps, and
+//! writes each record it keeps before it reads the next one. So a run's memory is one chunk, one
+//! record and one rendered record, whatever the input's length, and a failure late in an input keeps
+//! everything written before it: a record is rendered whole before any of it is written.
+//!
+//! # The header
+//!
+//! The first record is the header unless the run asked for `--no-headers`. `select` projects the
+//! header through its selection like every other record, `slice` writes it as it stands whatever
+//! its range keeps, and `count` never counts it. With `--no-headers` the first record is a data
+//! record, a selection of names has nothing to resolve against, and `count` counts it.
+//!
+//! # Width
+//!
+//! The first record's field count is the run's width. Every record a command *checks* must hold
+//! that many fields, and the commands differ in which ones they check:
+//!
+//! - `select` checks every data record, since every data record is projected;
+//! - `slice` checks the records it writes and no others, so a record outside the range may hold any
+//!   number of fields, which is what the unindexed Rust reader does;
+//! - `count` checks every record unless `--flexible` was given, and still refuses a quote or a
+//!   record past a cap when it is.
+//!
+//! A mismatch is a runtime failure, never a misread record: `CSV error: a record holds N fields
+//! where the first holds M`.
+//!
+//! # Empty inputs
+//!
+//! `slice` and `count` accept an empty input: a slice writes nothing and succeeds, and a count writes
+//! `0` and a LF. `select` cannot, since it has no width to resolve against, and refuses with
+//! `Input is empty.` and status 1, which is the oracle's own answer.
+//!
+//! # Writing
+//!
+//! Each record is written with one `io::write_all` to file descriptor 1, which is unbuffered: there
+//! is no second buffer between the rendered record and the descriptor, and so nothing to flush when
+//! a run ends. A record is rendered whole before that call, so a render or a cap failure writes
+//! nothing of the record it refused, and everything written before it stands. A failed write is a
+//! failure of the run -- status 1, with the operating system's sentence -- and that includes a
+//! reader that closed its end of the pipe, which the oracle instead dies of silently: `README.md`
+//! records that difference.
+
+use crate::caps;
+use crate::csv_reader::{ReadError, Reader, Record, Source, Step};
+use crate::csv_writer::{WriteError, Writer};
+use crate::decimal;
+use crate::select;
+use crate::slice::Slice;
+use std::io;
+use std::string::String;
+use std::vec::Vec;
+
+/// How a command ended, when it did not succeed.
+pub enum Stop {
+    /// A runtime failure: the sentence, one LF and status 1.
+    Failed(Vec<u8>),
+}
+
+/// What `select` prints for an input with no record at all.
+fn empty_input() -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"Input is empty.");
+    out
+}
+
+/// The sentence for a record whose field count is not the run's width.
+fn width_mismatch(expected: usize, found: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"CSV error: a record holds ");
+    decimal::push(&mut out, found);
+    out.extend_from_slice(b" fields where the first holds ");
+    decimal::push(&mut out, expected);
+    out
+}
+
+/// The sentence for a count that leaves the number type, which needs more records than a machine
+/// can hold but is still refused rather than wrapped.
+fn count_overflow() -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"count: the record count leaves the number type");
+    out
+}
+
+/// The sentence for a field a record does not hold, which no reader of this rewrite produces: a
+/// projection names columns the record's own width already admitted.
+fn missing_field(index: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"CSV error: the record does not hold the field at ");
+    decimal::push(&mut out, index);
+    out
+}
+
+/// The sentence for a record index that leaves the number type.
+fn index_overflow() -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"slice: the record index leaves the number type");
+    out
+}
+
+/// Writes bytes to standard output, answering a failure.
+///
+/// Every failure is the run's, a closed pipe included: the record it happened on is incomplete, so
+/// the run cannot be said to have succeeded.
+#[unconfined]
+pub fn write_stdout(bytes: &[u8]) -> Result<(), Stop> {
+    match io::write_all(1, bytes) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let mut out = Vec::new();
+            out.extend_from_slice(b"Failed to write standard output: ");
+            let text = format!("{}", error);
+            out.extend_from_slice(text.as_bytes());
+            Err(Stop::Failed(out))
+        }
+    }
+}
+
+/// Writes bytes to standard error, ignoring a write that fails.
+#[unconfined]
+pub fn write_stderr(bytes: &[u8]) {
+    let _ = io::write_all(2, bytes);
+}
+
+/// Opens the input a run reads: a file, or standard input when no file is named.
+#[unconfined]
+fn open(path: Option<&str>, delimiter: u8) -> Result<Reader, Stop> {
+    match Source::open(path) {
+        Ok(source) => Ok(Reader::new(source, delimiter)),
+        Err(error) => Err(Stop::Failed(ReadError::Io(error).message(path))),
+    }
+}
+
+/// The next record of an input, or the end of it.
+#[unconfined]
+fn read(reader: &mut Reader, path: Option<&str>) -> Result<Step, Stop> {
+    match reader.next() {
+        Ok(step) => Ok(step),
+        Err(error) => Err(Stop::Failed(error.message(path))),
+    }
+}
+
+/// The sentence for a rendered record past its cap.
+fn write_failure(error: &WriteError) -> Stop {
+    Stop::Failed(error.message())
+}
+
+/// The field at `index` of `record`, which a projection's own width guarantees.
+fn field_of(record: &Record, index: usize) -> Result<&[u8], Stop> {
+    match record.field(index) {
+        Some(bytes) => Ok(bytes),
+        None => Err(Stop::Failed(missing_field(index))),
+    }
+}
+
+/// Writes one record as it stands: every field, in order.
+#[unconfined]
+fn write_record(writer: &mut Writer, record: &Record) -> Result<(), Stop> {
+    writer.begin();
+    let mut at = 0;
+    while at < record.width() {
+        let field = field_of(record, at)?;
+        match writer.field(field) {
+            Ok(()) => {}
+            Err(error) => return Err(write_failure(&error)),
+        }
+        at += 1;
+    }
+    match writer.finish() {
+        Ok(()) => {}
+        Err(error) => return Err(write_failure(&error)),
+    }
+    write_stdout(writer.rendered())
+}
+
+/// Writes one record through a selection: its named columns, in the selection's order.
+///
+/// A selection that names no column -- a complement of every column -- is written as one empty
+/// field, which the writer quotes, so the record is not lost and the reader gives it back.
+#[unconfined]
+fn write_projected(writer: &mut Writer, record: &Record, columns: &Vec<usize>) -> Result<(), Stop> {
+    writer.begin();
+    if columns.len() == 0 {
+        match writer.field(b"") {
+            Ok(()) => {}
+            Err(error) => return Err(write_failure(&error)),
+        }
+    } else {
+        let mut at = 0;
+        while at < columns.len() {
+            let field = field_of(record, columns[at])?;
+            match writer.field(field) {
+                Ok(()) => {}
+                Err(error) => return Err(write_failure(&error)),
+            }
+            at += 1;
+        }
+    }
+    match writer.finish() {
+        Ok(()) => {}
+        Err(error) => return Err(write_failure(&error)),
+    }
+    write_stdout(writer.rendered())
+}
+
+/// `qsv select SELECTION [INPUT]`: the named columns of every record.
+///
+/// The selection is read before the input is opened, so a selection this rewrite cannot read is
+/// refused whatever the input is. It is resolved against the first record, before the header is
+/// written, so a selection that names a column the input does not hold writes nothing. An input
+/// with no record at all has no width to resolve against and is refused.
+///
+/// The header is projected through the same columns as every other record: the header decides which
+/// column a name means, and is then written as that column.
+#[unconfined]
+pub fn select(
+    text: &str,
+    path: Option<&str>,
+    delimiter: u8,
+    headers: bool,
+) -> Result<(), Stop> {
+    let selection = match select::parse(text) {
+        Ok(selection) => selection,
+        Err(error) => return Err(Stop::Failed(error.message())),
+    };
+    let mut reader = open(path, delimiter)?;
+    match read(&mut reader, path)? {
+        Step::End => return Err(Stop::Failed(empty_input())),
+        Step::Record => {}
+    }
+    let width = reader.record().width();
+    let header: Option<&Record> = if headers { Some(reader.record()) } else { None };
+    let columns = match selection.resolve(width, header) {
+        Ok(columns) => columns,
+        Err(error) => return Err(Stop::Failed(error.message())),
+    };
+    let mut writer = Writer::new();
+    write_projected(&mut writer, reader.record(), &columns)?;
+    loop {
+        match read(&mut reader, path)? {
+            Step::End => break,
+            Step::Record => {}
+        }
+        let found = reader.record().width();
+        if found != width {
+            return Err(Stop::Failed(width_mismatch(width, found)));
+        }
+        write_projected(&mut writer, reader.record(), &columns)?;
+    }
+    Ok(())
+}
+
+/// `qsv slice [OPTIONS] [INPUT]`: a range of the data records.
+///
+/// The slice is checked before the input is opened, and applied as the records are read: a record
+/// the range does not name is skipped without its width being checked, while a record the range
+/// names must hold the first record's width.
+#[unconfined]
+pub fn slice(
+    range: &Slice,
+    path: Option<&str>,
+    delimiter: u8,
+    headers: bool,
+) -> Result<(), Stop> {
+    match range.resolve() {
+        Ok(()) => {}
+        Err(error) => return Err(Stop::Failed(error.message())),
+    }
+    let mut reader = open(path, delimiter)?;
+    let mut writer = Writer::new();
+    match read(&mut reader, path)? {
+        // An empty input has no header to write and no data record to keep.
+        Step::End => return Ok(()),
+        Step::Record => {}
+    }
+    let width = reader.record().width();
+    if headers {
+        write_record(&mut writer, reader.record())?;
+    }
+    let mut index: usize = 0;
+    if !headers {
+        // With no header the first record is the first data record, and the width the others are
+        // checked against is its own.
+        if range.contains(index) {
+            write_record(&mut writer, reader.record())?;
+        }
+        index = 1;
+    }
+    loop {
+        match read(&mut reader, path)? {
+            Step::End => break,
+            Step::Record => {}
+        }
+        if range.contains(index) {
+            let found = reader.record().width();
+            if found != width {
+                return Err(Stop::Failed(width_mismatch(width, found)));
+            }
+            write_record(&mut writer, reader.record())?;
+        }
+        index = match caps::grew_by(index, 1) {
+            Some(next) => next,
+            None => return Err(Stop::Failed(index_overflow())),
+        };
+    }
+    Ok(())
+}
+
+/// `qsv count [OPTIONS] [INPUT]`: how many data records the input holds.
+///
+/// The count is written only after the whole input has been read and admitted, so a failure late in
+/// the input writes nothing of the count, and the header is not counted. `--flexible` stops the
+/// width checks and keeps every other one: a quote or a record past a cap is still refused.
+#[unconfined]
+pub fn count(
+    path: Option<&str>,
+    delimiter: u8,
+    headers: bool,
+    flexible: bool,
+) -> Result<(), Stop> {
+    let mut reader = open(path, delimiter)?;
+    let mut total: usize = 0;
+    let mut width: usize = 0;
+    let mut first = true;
+    loop {
+        match read(&mut reader, path)? {
+            Step::End => break,
+            Step::Record => {}
+        }
+        let found = reader.record().width();
+        if first {
+            first = false;
+            width = found;
+            if headers {
+                // The header sets the width, and is not a data record.
+                continue;
+            }
+        }
+        if !flexible && found != width {
+            return Err(Stop::Failed(width_mismatch(width, found)));
+        }
+        total = match total.checked_add(1) {
+            Some(total) => total,
+            None => return Err(Stop::Failed(count_overflow())),
+        };
+    }
+    let mut out: Vec<u8> = Vec::new();
+    decimal::push(&mut out, total);
+    out.push(b'\n');
+    write_stdout(&out)
+}

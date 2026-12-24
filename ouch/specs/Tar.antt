@@ -1,0 +1,119 @@
+-- What `src/tar.rt` states of the format's layout: one block, the zero bytes that pad a payload,
+-- the cursors that the writer and the reader both step by, the one join that a header's name and
+-- prefix make, and the canonical path policy that both directions apply.
+--
+-- The model is the arithmetic of the layout, and nothing else. Which bytes a header holds, which
+-- paths the policy admits, and which refusals a malformed archive earns are the implementation's
+-- own checks, stated in its own prose. What is here is what a theorem can say about a cursor, so
+-- that a writer's next step and a reader's next step are the same function.
+--
+-- The connections to code are the `ensures` clauses of `src/tar.rt`: `padding_from` is
+-- `padding_of`, `padded` is `padded_length`, `payload_start` is `header_end`, `next_header` is
+-- `next_header`, `with_prefix` is `joined_path`, and `allowed_byte` is `allowed_byte`. The first
+-- three are the writer's own padding arithmetic as well as the reader's: `append_padding` and
+-- `append_block` call `padding_from` before they push a zero, and the reader steps by `next_header`.
+-- `proofs/Tar.antt` proves the facts below about them.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌
+from native.Bool use eqb, leb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- One tar block: a header, a whole payload block, or an end block.
+abbrev pub block : ℕ
+block = 512
+
+-- The bytes that a payload of `size` occupies once it is padded with zeros to whole blocks. A size
+-- that is already whole needs no padding, which is what the second `%` says.
+abbrev pub padded_length : ℕ → ℕ
+padded_length size = size + (block - size % block) % block
+
+-- Where a header's payload starts: the block after it.
+abbrev pub header_end : ℕ → ℕ
+header_end at = at + block
+
+-- Where a payload of `size` ends, before the zeros that pad it.
+abbrev pub payload_end : ℕ → ℕ → ℕ
+payload_end at size = header_end at + size
+
+-- Where the next header starts: after the payload and its padding.
+abbrev pub next_header : ℕ → ℕ → ℕ
+next_header at size = header_end at + padded_length size
+
+-- The zero bytes that pad one payload to a whole block.
+abbrev pub padding_length : ℕ → ℕ → ℕ
+padding_length at size = next_header at size - payload_end at size
+
+-- The same zeros, stated from the bytes written so far rather than from a header's offset: what a
+-- writer adds to reach the next whole block. `src/tar.rt`'s `padding_from` is this function, and
+-- `append_padding` and `append_block` both call it, so the bytes a writer pads with are the bytes
+-- the reader skips.
+abbrev pub padding_of : ℕ → ℕ
+padding_of used = padded_length used - used
+
+-- A header's `prefix/name` join: the one place that this join adds a separator, and the model of the
+-- assumption that the two fields hold no separator of their own. A prefix is itself a path of one or
+-- more components, so the path a ustar header spells may hold more separators than this one: they
+-- are the prefix's own, and the join only ever adds the one between the two fields.
+abbrev pub joined_path : List ℕ → List ℕ → List ℕ
+joined_path prefix name = prefix ++ [ 47 ] ++ name
+
+-- The cursor after the last explicit header of an archive whose payload sizes are `sizes`, starting
+-- at `at`. The writer steps by this function once per header, and the reader repeats the same step,
+-- so a manifest's serialization is read back at the offsets it was written at.
+abbrev pub archive_span : List ℕ → ℕ → ℕ
+archive_span [] at = at
+archive_span (size ∷ rest) at = archive_span rest (next_header at size)
+
+-- The offset of each explicit header, starting at `at`: the writer's own sequence.
+abbrev pub header_offsets : List ℕ → ℕ → List ℕ
+header_offsets [] at = []
+header_offsets (size ∷ rest) at = at ∷ header_offsets rest (next_header at size)
+
+-- An admitted manifest's explicit order: a list of node numbers in which no number appears twice,
+-- so a listing shows one line per header. This is the model of the admission rule's shape. The
+-- policy itself -- canonical paths, implied directories, the entry and component counts -- is the
+-- admission check's own rule.
+abbrev pub ListedOnce : List ℕ → Type 0
+ListedOnce order =
+    (i j k : ℕ) → get_elem? order i ≡ some k → get_elem? order j ≡ some k → i ≡ j
+
+-- ---------------------------------------------------------------------------------------------
+-- The canonical path policy
+-- ---------------------------------------------------------------------------------------------
+
+-- The bytes that a canonical path component may hold: every byte from 0x20 up, except DEL, the
+-- backslash and the colon. A control byte, a DEL, a backslash and a colon are what the policy
+-- refuses; a separator is allowed in a path but never inside a component, which is why
+-- `canonical_from` handles it separately.
+abbrev pub allowed_byte : ℕ → Bool
+allowed_byte byte =
+    leb 32 byte && not (eqb byte 127) && not (eqb byte 92) && not (eqb byte 58)
+
+-- The path separator, `/`, which is the one byte that `allowed_byte` says nothing about.
+abbrev pub path_separator : ℕ
+path_separator = 47
+
+-- A canonical path, read one byte at a time from the front. `expect` says that the byte read next
+-- has to be a component's first byte: it is true at the start and after a separator, so the path
+-- cannot be empty, cannot start with a separator, cannot hold two separators together, and cannot
+-- end with one. Every other byte must be allowed, and no component is ever empty for the same
+-- reason. The false case `suc zero ≡ zero` is the model's way of saying that such a path is not
+-- admitted; a path of at least one component is what the policy takes.
+abbrev pub canonical_from : (expect : Bool) (bytes : List ℕ) → Type 0
+canonical_from true [] = (suc zero ≡ zero)
+canonical_from false [] = (zero ≡ zero)
+canonical_from expect (byte ∷ rest) =
+    cond (eqb byte path_separator)
+        ((expect ≡ false) × canonical_from true rest)
+        ((allowed_byte byte ≡ true) × canonical_from false rest)
+
+-- A canonical relative path: the bytes that the model admits from a component's first byte. What
+-- the policy checks beyond this -- the component count, the component length and UTF-8 -- belongs
+-- to the limits and to the decoder.
+abbrev pub canonical_path : List ℕ → Type 0
+canonical_path bytes = canonical_from true bytes

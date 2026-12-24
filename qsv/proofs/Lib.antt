@@ -1,0 +1,8 @@
+-- The proofs of this crate.
+--
+-- Every routine goal is closed by the default tactic. The model's own lemmas -- the codec's round
+-- trip, its partition fold, and the slice's and the selection's arithmetic -- are stated and proved
+-- in their own files, below `mod`.
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+pub mod Model

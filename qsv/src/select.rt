@@ -1,0 +1,602 @@
+#![dialect(Rust)]
+
+//! The bounded selection language of `qsv select`: which columns a record keeps, in which order.
+//!
+//! # The language
+//!
+//! A selection is a comma-separated list of *selectors*, optionally preceded by one `!`. A selector
+//! is one of:
+//!
+//! - a one-based column position, as in `3`;
+//! - `_`, the last column of the record;
+//! - a simple ASCII name, as in `name`: a letter or `_` followed by letters, digits or `_`, which is
+//!   the header's field with exactly those bytes. A lone `_` is not a name: it is the last column;
+//! - an inclusive range of positions, as in `2-4`, whose two ends are each an ASCII decimal or `_`,
+//!   the last column, and at most one of which may be absent: `2-` runs to the last column and `-3`
+//!   starts at the first. A range whose start is past its end is read backwards, so `4-2` is the
+//!   three columns 4, 3 and 2, in that order, `_-2` runs backwards from the last column and `2-_`
+//!   forwards to it.
+//!
+//! `!` complements the whole list: the selection is then every column the list does not name, in the
+//! record's own order. Entries the list repeats stay repeated, and the written order is kept, so
+//! `3,1,3` names three entries and writes the third column, the first and the third again. For a
+//! complement, a column named at least once is left out once.
+//!
+//! A name resolves to the *first* header field with those bytes, and to nothing at all when the run
+//! reads no header. A position, `_` and a range need no header: they are checked against the width
+//! of the first record.
+//!
+//! # What is deferred
+//!
+//! This rewrite reads the part of the language that its own commands need and refuses the rest
+//! rather than guessing: quoted selectors, a regex selector, an occurrence count such as `name[2]`,
+//! a random or sorted order, and any byte that is not part of the grammar above. Such a text is a
+//! misuse of the command line (status 2) with a sentence of its own, and `README.md` records the
+//! exclusion.
+//!
+//! # What is checked, and when
+//!
+//! The whole capped text is read as far as its *spelling* before any number in it is converted, so
+//! a text the grammar does not read at all -- an empty selection, two commas in a row, a `-` twice
+//! in one range, a range end that is neither a decimal nor `_`, an occurrence count -- is a *syntax*
+//! refusal wherever in the list it stands, and [`crate::cli`] reports it as a misuse of the command
+//! line (status 2). Only then are the numbers converted, so a zero position or one past the number
+//! type is a refusal against the input (status 1). Everything else is checked against the input: the
+//! two caps ([`crate::caps::MAX_SELECTOR_BYTES`] bytes of text and [`crate::caps::MAX_PROJECTED`]
+//! entries, each charged with `caps::admits_entry` before its vector grows) and then the resolution
+//! against the first record. Every one of those happens before the header is written, so a refusal
+//! leaves standard output empty.
+//!
+//! # Widths
+//!
+//! A record's width is the number of fields it holds, and a selection resolved against one width
+//! projects only records of that width: a record that holds a different number of fields is refused
+//! by the command before anything of it is written, with the sentence `crate::commands` states. That
+//! is the oracle's own fixed-width behaviour with the default reader, and `README.md` records it.
+
+use crate::caps;
+use crate::csv_reader::Record;
+use crate::decimal;
+use std::string::String;
+use std::vec::Vec;
+
+/// One selector of a selection, as the text spelled it.
+pub enum Selector {
+    /// A one-based column position.
+    Position(usize),
+    /// `_`: the record's last column.
+    Last,
+    /// A header field's bytes, which resolve to the first field with them.
+    Name(String),
+    /// An inclusive range of positions, either endpoint allowed to be absent.
+    Range {
+        /// The first position, one-based, or `None` for the record's first column.
+        start: Option<Endpoint>,
+        /// The last position, one-based, or `None` for the record's last column.
+        end: Option<Endpoint>,
+    },
+}
+
+/// One end of a range.
+pub enum Endpoint {
+    /// A one-based column position.
+    Position(usize),
+    /// `_`: the record's last column.
+    Last,
+}
+
+/// A parsed selection: its selectors in written order, and whether it complements them.
+pub struct Selection {
+    items: Vec<Selector>,
+    complement: bool,
+}
+
+/// Why a selection was refused, or why a record could not be projected through it.
+pub enum SelectError {
+    /// The selection's text holds nothing to read.
+    Empty,
+    /// The selection's text is past [`caps::MAX_SELECTOR_BYTES`].
+    TooLong,
+    /// A position is zero, and positions start at one.
+    Zero,
+    /// A selector is not part of the language this rewrite reads, or its text is malformed.
+    Invalid,
+    /// A number in the selection leaves the number type.
+    Overflow,
+    /// A name has no header field, and the run reads no header record.
+    NoHeaders,
+    /// No header field holds this name's bytes.
+    UnknownName(String),
+    /// A position or a span names a column the record does not hold.
+    OutOfBounds {
+        /// The position named, one-based.
+        position: usize,
+        /// The width it was checked against.
+        width: usize,
+    },
+    /// The selection projects more entries than [`caps::MAX_PROJECTED`].
+    TooManyEntries,
+}
+
+impl SelectError {
+    /// Whether this is a refusal of the selection's *text*, which the command line reports as a
+    /// misuse (status 2), rather than of the selection against an input (status 1).
+    pub fn is_syntax(&self) -> bool {
+        match self {
+            SelectError::Empty => true,
+            SelectError::Invalid => true,
+            _ => false,
+        }
+    }
+
+    /// The reason for this refusal, without the command's name or a final newline.
+    pub fn reason(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        match self {
+            SelectError::Empty => {
+                out.extend_from_slice(b"the selection is empty");
+            }
+            SelectError::TooLong => {
+                out.extend_from_slice(b"the selection is longer than 16384 bytes");
+            }
+            SelectError::Zero => {
+                out.extend_from_slice(b"0 is not a column position; positions start at 1");
+            }
+            SelectError::Invalid => {
+                out.extend_from_slice(
+                    b"unsupported selector; this rewrite reads positions, names, ranges and one leading !",
+                );
+            }
+            SelectError::Overflow => {
+                out.extend_from_slice(b"a number in the selection leaves the number type");
+            }
+            SelectError::NoHeaders => {
+                out.extend_from_slice(b"a column name needs a header record");
+            }
+            SelectError::UnknownName(name) => {
+                out.extend_from_slice(b"no column is named ");
+                out.extend_from_slice(name.as_bytes());
+            }
+            SelectError::OutOfBounds { position, width } => {
+                out.extend_from_slice(b"column ");
+                decimal::push(&mut out, *position);
+                out.extend_from_slice(b" is not in a record of ");
+                decimal::push(&mut out, *width);
+                if *width == 1 {
+                    out.extend_from_slice(b" column");
+                } else {
+                    out.extend_from_slice(b" columns");
+                }
+            }
+            SelectError::TooManyEntries => {
+                out.extend_from_slice(b"the selection projects more than 4096 entries");
+            }
+        }
+        out
+    }
+
+    /// The stable sentence for this refusal, without its final newline: `select:` and the reason.
+    pub fn message(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        out.extend_from_slice(b"select: ");
+        out.extend_from_slice(self.reason().as_slice());
+        out
+    }
+}
+
+/// Reads a selection's text.
+pub fn parse(text: &str) -> Result<Selection, SelectError> {
+    if text.len() > caps::MAX_SELECTOR_BYTES {
+        return Err(SelectError::TooLong);
+    }
+    if text.len() == 0 {
+        return Err(SelectError::Empty);
+    }
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    let mut complement = false;
+    if bytes[0] == b'!' {
+        complement = true;
+        at = 1;
+        if at == bytes.len() {
+            return Err(SelectError::Empty);
+        }
+    }
+    // The spelling of the whole list first: a text the grammar does not read is a misuse of the
+    // command line wherever it stands, so `0,` and `0,a-2` are malformed rather than a zero.
+    let mut spelled: Vec<Written> = Vec::new();
+    loop {
+        let start = at;
+        while at < bytes.len() && bytes[at] != b',' {
+            at += 1;
+        }
+        if at == start {
+            // Two commas in a row, a leading one or a trailing one: no selector stands here.
+            return Err(SelectError::Invalid);
+        }
+        spelled.push(written(&text[start..at])?);
+        if at == bytes.len() {
+            break;
+        }
+        at += 1;
+        if at == bytes.len() {
+            return Err(SelectError::Invalid);
+        }
+    }
+    // Then the numbers, in written order, so only a text that reads reaches a zero or a number past
+    // the number type.
+    let mut items: Vec<Selector> = Vec::new();
+    let mut index = 0;
+    while index < spelled.len() {
+        items.push(selector(&spelled[index])?);
+        index += 1;
+    }
+    Ok(Selection { items: items, complement: complement })
+}
+
+/// One selector's text, read as far as its spelling: what it names, with no number converted yet.
+enum Written {
+    /// `_`: the record's last column.
+    Last,
+    /// ASCII digits: a position.
+    Digits(String),
+    /// A simple ASCII name.
+    Name(String),
+    /// A range, each end either written or absent.
+    Range {
+        /// The end the range starts at.
+        start: Option<WrittenEnd>,
+        /// The end the range stops at.
+        end: Option<WrittenEnd>,
+    },
+}
+
+/// One end of a range's text, which is a decimal or `_`.
+enum WrittenEnd {
+    /// ASCII digits: a position.
+    Digits(String),
+    /// `_`: the record's last column.
+    Last,
+}
+
+/// Reads one selector's text, which holds no comma, as far as its spelling.
+///
+/// No number is converted here, so a selector whose text is malformed is refused as malformed even
+/// when a number in it is zero or past the number type.
+fn written(text: &str) -> Result<Written, SelectError> {
+    let bytes = text.as_bytes();
+    if bytes.len() == 0 {
+        return Err(SelectError::Invalid);
+    }
+    if text == "_" {
+        return Ok(Written::Last);
+    }
+    let mut cut: Option<usize> = None;
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'-' {
+            if cut.is_some() {
+                return Err(SelectError::Invalid);
+            }
+            cut = Some(at);
+        }
+        at += 1;
+    }
+    match cut {
+        Some(cut) => {
+            let left = &text[..cut];
+            let right = &text[cut + 1..];
+            if left.len() == 0 && right.len() == 0 {
+                return Err(SelectError::Invalid);
+            }
+            Ok(Written::Range { start: written_end(left)?, end: written_end(right)? })
+        }
+        None => {
+            if all_digits(bytes) {
+                return Ok(Written::Digits(owned(text)));
+            }
+            if is_name(bytes) {
+                return Ok(Written::Name(owned(text)));
+            }
+            Err(SelectError::Invalid)
+        }
+    }
+}
+
+/// Reads one end of a range, which holds no `-` and may be absent.
+fn written_end(text: &str) -> Result<Option<WrittenEnd>, SelectError> {
+    if text.len() == 0 {
+        return Ok(None);
+    }
+    if text == "_" {
+        return Ok(Some(WrittenEnd::Last));
+    }
+    if all_digits(text.as_bytes()) {
+        return Ok(Some(WrittenEnd::Digits(owned(text))));
+    }
+    Err(SelectError::Invalid)
+}
+
+/// The selector `spelled` reads, with every number in it converted.
+fn selector(spelled: &Written) -> Result<Selector, SelectError> {
+    match spelled {
+        Written::Last => Ok(Selector::Last),
+        Written::Digits(text) => Ok(Selector::Position(position(text.as_str())?)),
+        Written::Name(name) => Ok(Selector::Name(owned(name.as_str()))),
+        Written::Range { start, end } => {
+            Ok(Selector::Range { start: endpoint(start)?, end: endpoint(end)? })
+        }
+    }
+}
+
+/// One end of a range, with its number converted.
+fn endpoint(spelled: &Option<WrittenEnd>) -> Result<Option<Endpoint>, SelectError> {
+    match spelled {
+        Some(end) => Ok(Some(one_endpoint(end)?)),
+        None => Ok(None),
+    }
+}
+
+/// One written end of a range, with its number converted.
+fn one_endpoint(spelled: &WrittenEnd) -> Result<Endpoint, SelectError> {
+    match spelled {
+        WrittenEnd::Last => Ok(Endpoint::Last),
+        WrittenEnd::Digits(text) => Ok(Endpoint::Position(position(text.as_str())?)),
+    }
+}
+
+/// A one-based position, refused when it is zero or leaves the number type.
+fn position(text: &str) -> Result<usize, SelectError> {
+    let value = match number(text) {
+        Some(value) => value,
+        None => return Err(SelectError::Overflow),
+    };
+    if value == 0 {
+        return Err(SelectError::Zero);
+    }
+    Ok(value)
+}
+
+/// The number that all-digit `text` names, or `None` when it leaves the number type or holds a byte
+/// that is not a digit.
+fn number(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.len() == 0 {
+        return None;
+    }
+    let mut value: usize = 0;
+    let mut at = 0;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        if byte < b'0' || byte > b'9' {
+            return None;
+        }
+        let digit = (byte - b'0') as usize;
+        let stepped = match value.checked_mul(10) {
+            Some(stepped) => stepped,
+            None => return None,
+        };
+        value = match stepped.checked_add(digit) {
+            Some(value) => value,
+            None => return None,
+        };
+        at += 1;
+    }
+    Some(value)
+}
+
+/// Whether every byte of `bytes` is a decimal digit.
+fn all_digits(bytes: &[u8]) -> bool {
+    if bytes.len() == 0 {
+        return false;
+    }
+    let mut at = 0;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        if byte < b'0' || byte > b'9' {
+            return false;
+        }
+        at += 1;
+    }
+    true
+}
+
+/// Whether `bytes` is a simple ASCII name: a letter or `_`, then letters, digits or `_`.
+///
+/// A lone `_` is the last column rather than a name, and a name never holds a `-`, which is a
+/// range's own byte.
+fn is_name(bytes: &[u8]) -> bool {
+    if bytes.len() == 0 {
+        return false;
+    }
+    let first = bytes[0];
+    if !(is_alpha(first) || first == b'_') {
+        return false;
+    }
+    let mut at = 1;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        if !(is_alpha(byte) || byte == b'_' || (byte >= b'0' && byte <= b'9')) {
+            return false;
+        }
+        at += 1;
+    }
+    true
+}
+
+/// Whether `byte` is an ASCII letter.
+fn is_alpha(byte: u8) -> bool {
+    (byte >= b'a' && byte <= b'z') || (byte >= b'A' && byte <= b'Z')
+}
+
+/// One text, owned.
+fn owned(text: &str) -> String {
+    let mut out = String::new();
+    out.push_str(text);
+    out
+}
+
+impl Selection {
+    /// The columns this selection names in a record of `width` fields, as zero-based indices.
+    ///
+    /// `header` is the header record, when the run reads one: a name resolves against it and a name
+    /// with no header is refused. Positions, `_` and ranges are checked against `width` whether a
+    /// header is read or not. The answer holds the columns in written order, with a repeat kept, and
+    /// for a complement the columns the list does not name, in the record's own order.
+    pub fn resolve(&self, width: usize, header: Option<&Record>) -> Result<Vec<usize>, SelectError> {
+        let mut chosen: Vec<usize> = Vec::new();
+        let mut at = 0;
+        while at < self.items.len() {
+            self.expand(&self.items[at], width, header, &mut chosen)?;
+            at += 1;
+        }
+        if !self.complement {
+            return Ok(chosen);
+        }
+        // A complement keeps the record's own order, and leaves out a column the list named, even
+        // when the list named it twice.
+        let mut out: Vec<usize> = Vec::new();
+        let mut column = 0;
+        while column < width {
+            if !named(&chosen, column) {
+                push_entry(&mut out, column)?;
+            }
+            column += 1;
+        }
+        Ok(out)
+    }
+
+    /// Adds the columns one selector names to `out`.
+    fn expand(
+        &self,
+        item: &Selector,
+        width: usize,
+        header: Option<&Record>,
+        out: &mut Vec<usize>,
+    ) -> Result<(), SelectError> {
+        match item {
+            Selector::Position(position) => {
+                let index = column_of(*position, width)?;
+                push_entry(out, index)
+            }
+            Selector::Last => push_entry(out, last_column(width)?),
+            Selector::Name(name) => {
+                let record = match header {
+                    Some(record) => record,
+                    None => return Err(SelectError::NoHeaders),
+                };
+                let mut column = 0;
+                while column < record.width() {
+                    match record.field(column) {
+                        Some(bytes) => {
+                            if bytes == name.as_bytes() {
+                                return push_entry(out, column);
+                            }
+                        }
+                        None => {}
+                    }
+                    column += 1;
+                }
+                Err(SelectError::UnknownName(owned(name.as_str())))
+            }
+            Selector::Range { start, end } => {
+                let first = match start {
+                    Some(endpoint) => endpoint_column(endpoint, width)?,
+                    None => first_column(width)?,
+                };
+                let last = match end {
+                    Some(endpoint) => endpoint_column(endpoint, width)?,
+                    None => last_column(width)?,
+                };
+                // The span's two ends in order, from the shared helpers, so a range read backwards
+                // walks the same two numbers as one read forwards.
+                let low = caps::span_low(first, last);
+                let high = caps::span_high(first, last);
+                let mut taken: usize = 0;
+                loop {
+                    let index = if first <= last {
+                        match low.checked_add(taken) {
+                            Some(index) => index,
+                            None => return Err(SelectError::Overflow),
+                        }
+                    } else {
+                        match high.checked_sub(taken) {
+                            Some(index) => index,
+                            None => return Err(SelectError::Overflow),
+                        }
+                    };
+                    push_entry(out, index)?;
+                    let done = if first <= last {
+                        index == high
+                    } else {
+                        index == low
+                    };
+                    if done {
+                        return Ok(());
+                    }
+                    taken += 1;
+                }
+            }
+        }
+    }
+}
+
+/// A one-based position as a zero-based column of a record of `width` fields.
+fn column_of(position: usize, width: usize) -> Result<usize, SelectError> {
+    if position == 0 || position > width {
+        return Err(SelectError::OutOfBounds { position: position, width: width });
+    }
+    Ok(position - 1)
+}
+
+/// A record's first column, zero. A record holds at least one field, which a width of zero would
+/// deny.
+fn first_column(width: usize) -> Result<usize, SelectError> {
+    if width == 0 {
+        return Err(SelectError::OutOfBounds { position: 1, width: width });
+    }
+    Ok(0)
+}
+
+/// A record's last column, which is `width - 1`.
+fn last_column(width: usize) -> Result<usize, SelectError> {
+    if width == 0 {
+        return Err(SelectError::OutOfBounds { position: 1, width: width });
+    }
+    Ok(width - 1)
+}
+
+/// The zero-based column one end of a range names in a record of `width` fields.
+fn endpoint_column(endpoint: &Endpoint, width: usize) -> Result<usize, SelectError> {
+    match endpoint {
+        Endpoint::Position(position) => column_of(*position, width),
+        Endpoint::Last => last_column(width),
+    }
+}
+
+/// Whether `column` is one of `chosen`.
+fn named(chosen: &Vec<usize>, column: usize) -> bool {
+    let mut at = 0;
+    while at < chosen.len() {
+        if chosen[at] == column {
+            return true;
+        }
+        at += 1;
+    }
+    false
+}
+
+/// Adds one projected entry, charging it against [`caps::MAX_PROJECTED`] first.
+fn push_entry(out: &mut Vec<usize>, index: usize) -> Result<(), SelectError> {
+    let held = out.len();
+    if !caps::admits_entry(held) {
+        return Err(SelectError::TooManyEntries);
+    }
+    out.push(index);
+    // The charge and the growth agree: `entry_grew` is the entry total after one more, which is
+    // exactly what the vector holds now.
+    if out.len() != caps::entry_grew(held) {
+        return Err(SelectError::TooManyEntries);
+    }
+    Ok(())
+}

@@ -1,0 +1,1202 @@
+#![dialect(Rust)]
+
+//! The command line: arguments, the input transports, and the one output they produce.
+//!
+//! # Arguments
+//!
+//! The shape follows the oracle's `crates/jql/src/args.rs`, so that a differential test can compare
+//! status, standard output and standard error byte for byte:
+//!
+//! * `-i`/`--inline`, `-r`/`--raw-string`, `-S`/`--sort-keys`, `-s`/`--stream` and
+//!   `-v`/`--validate` are flags. A short bundle is several of them, as in `-si`, and a value may be
+//!   attached to `-q`, as in `-qi`, or written after it, as in `-q i`.
+//! * `-q`/`--query <FILE>` reads the query from a file, and `--query=FILE` attaches it.
+//! * `--` ends option recognition. Positionals before it and after it are the same two positionals.
+//! * `--validate` conflicts with `--inline`, `--sort-keys` and `--query <FILE>`, exactly as the
+//!   oracle's clap definition says, and every flag refuses a second use. A misuse prints the
+//!   oracle's own wording and exits 2.
+//! * `-h`/`--help` prints the summary, and `-V`/`--version` prints `jql 9.0.6`. Either wins over the
+//!   rest of the command line, as in clap, but only once the arguments before it have been read.
+//!
+//! The first positional is the query and the second is the data file. With `--validate` or
+//! `--query <FILE>` there is no query positional, so a lone positional is the data file, and two
+//! positionals are refused with the oracle's sentence. Without a query at all, the missing-argument
+//! misuse is clap's.
+//!
+//! # Transports
+//!
+//! * A data file is read whole, [`MAX_INPUT`] bytes at most, and may hold several documents in
+//!   sequence; `--stream` does not change that, as in the oracle.
+//! * Standard input without `--stream` is also read whole, and holds several documents.
+//! * Standard input with `--stream` is read a line at a time, and each line holds exactly one
+//!   document: a second value on the same line is a failure. A line ends at an LF, and the CR of a
+//!   CRLF is not part of it; a last line without an LF is still a line. Empty input is no line at
+//!   all, which is success, while a blank line holds no document and fails. [`MAX_INPUT`] counts
+//!   the payload: the delimiter is not charged, so a line of exactly the cap is admitted with an LF
+//!   or a CRLF, while a CR that the LF does not follow — one before another byte, or one at the end
+//!   of the input — is payload and is charged.
+//! * `--validate` asks the admitted reader: one value for a whole input, and one value per line
+//!   with `--stream` on standard input, where each verdict is written before the next line is read.
+//!
+//! Every transport is checked as UTF-8, and a whole input's documents are read one at a time with
+//! [`json::parse_one`], so only one document's arena is alive at a moment. A whole input is admitted
+//! in full before any result is selected, so a document that breaks the grammar late in the input is
+//! the error rather than a selection that failed earlier; the second pass then selects and renders
+//! each document into the one output buffer. One node budget covers every document of a whole
+//! input, and a streamed line starts a fresh one. [`MAX_OUTPUT`] bytes bound a whole run and each
+//! streamed line, and nothing reaches standard output until the whole input has succeeded. A
+//! streamed line, on the other hand, is written before the next line is read, so a later failure
+//! keeps it.
+//!
+//! The cap on a streamed line and the one-document line replace the oracle's absence of both, and
+//! the cap messages are this rewrite's own. `README.md` records those boundaries.
+//!
+//! # Output
+//!
+//! The rendered result is followed by exactly one LF. `--raw-string` writes a root string's text
+//! without quotes and without its own trailing LFs, so `--raw-string` output ends with exactly one
+//! LF as well; the oracle instead keeps the string's LFs and adds one more, which `README.md`
+//! records. `--inline` wins over `--raw-string`, and `--sort-keys` orders every object of the
+//! result. A failed write to standard output is a failure and exits 1, except for a broken pipe,
+//! which both this program and the oracle treat as a finished run: the reader has gone. A streamed
+//! run stops at that write with status 0, leaving the lines after it unread, where reading on would
+//! wait for input that can no longer be answered.
+//!
+//! Diagnostics are the oracle's: a query or selection failure writes its own sentence and one LF
+//! and exits 1, a file that cannot be read writes `Error: Failed to read from file <path>` with its
+//! cause, and success exits 0. A number form that the reader cannot hold names itself after the
+//! generic sentence, so `-0`, a fraction or exponent, and an integer past `i64`/`u64` are told
+//! apart from a document that is merely malformed; `--validate` keeps its one invalid sentence.
+
+use crate::json;
+use crate::query::{self, Query};
+use crate::render::{Renderer, Style};
+use crate::select::{self, Selection};
+use std::env;
+use std::fs::File;
+use std::io::{self, ErrorKind, Read};
+use std::str;
+use std::string::String;
+use std::vec::Vec;
+
+/// The most bytes of input that one run keeps: 16 MiB.
+pub const MAX_INPUT: usize = 16 * 1024 * 1024;
+
+/// The most bytes of output that one run renders: 32 MiB.
+pub const MAX_OUTPUT: usize = 32 * 1024 * 1024;
+
+/// The size of the buffer that input is read through, so reading itself is bounded.
+const CHUNK: usize = 4096;
+
+/// What `--version` prints.
+fn version() -> &'static [u8] {
+    b"jql 9.0.6\n"
+}
+
+/// What `--help` prints: the oracle's summary, which `-h` prints there too.
+fn help() -> &'static [u8] {
+    b"jql - JSON Query Language - is a fast and simple command-line tool to manipulate JSON data.\n\nUsage: jql [OPTIONS] [QUERY] [OPTIONAL_FILE]\n\nArguments:\n  [QUERY]          Query to apply to the JSON data\n  [OPTIONAL_FILE]  JSON file to use\n\nOptions:\n  -i, --inline        Inline the JSON output\n  -q, --query <FILE>  Read the query from file\n  -r, --raw-string    Write to stdout without JSON double-quotes (string only)\n  -S, --sort-keys     Sort the keys of every object in the JSON output\n  -s, --stream        Read a stream of JSON data line by line\n  -v, --validate      Validate the JSON data\n  -h, --help          Print help (see more with '--help')\n  -V, --version       Print version\n"
+}
+
+/// The usage line that every message without its own one uses.
+fn usage_all() -> &'static [u8] {
+    b"Usage: jql [OPTIONS] [QUERY] [OPTIONAL_FILE]"
+}
+
+/// How a run ended, for [`run`].
+enum Stop {
+    /// A failure: the message and one LF on standard error, and status 1.
+    Failed(Vec<u8>),
+    /// A misuse: the whole clap-style text, which ends with its own LF, and status 2.
+    Misused(Vec<u8>),
+    /// The reader of standard output has gone: a finished run, with status 0. It stops at the
+    /// first write that the reader refused, rather than reading on through standard input.
+    Finished,
+}
+
+/// The command line, as this program reads it.
+struct Options {
+    inline: bool,
+    raw_string: bool,
+    sort_keys: bool,
+    stream: bool,
+    validate: bool,
+    query_file: Option<String>,
+    query: Option<String>,
+    file: Option<String>,
+}
+
+impl Options {
+    fn new() -> Options {
+        Options {
+            inline: false,
+            raw_string: false,
+            sort_keys: false,
+            stream: false,
+            validate: false,
+            query_file: None,
+            query: None,
+            file: None,
+        }
+    }
+}
+
+/// What the arguments ask for, once they have been read.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Action {
+    Run,
+    Help,
+    Version,
+}
+
+/// One flag, in the order the arguments wrote it.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Flag {
+    Inline,
+    RawString,
+    SortKeys,
+    Stream,
+    Validate,
+    QueryFile,
+}
+
+impl Flag {
+    /// The name that a diagnostic uses.
+    fn long(self) -> &'static str {
+        match self {
+            Flag::Inline => "--inline",
+            Flag::RawString => "--raw-string",
+            Flag::SortKeys => "--sort-keys",
+            Flag::Stream => "--stream",
+            Flag::Validate => "--validate",
+            Flag::QueryFile => "--query <FILE>",
+        }
+    }
+}
+
+/// Whether two flags may not be used together.
+fn conflict(left: Flag, right: Flag) -> bool {
+    match left {
+        Flag::Validate => match right {
+            Flag::Inline | Flag::SortKeys | Flag::QueryFile => true,
+            _ => false,
+        },
+        Flag::Inline | Flag::SortKeys | Flag::QueryFile => match right {
+            Flag::Validate => true,
+            _ => false,
+        },
+        Flag::RawString | Flag::Stream => false,
+    }
+}
+
+/// Runs the command line and answers the process status: 0 for success, 1 for a failure, 2 for a
+/// misuse.
+#[unconfined]
+pub fn run() -> u8 {
+    match execute() {
+        Ok(()) => 0,
+        Err(Stop::Finished) => 0,
+        Err(Stop::Misused(text)) => {
+            write_stderr(text.as_slice());
+            2
+        }
+        Err(Stop::Failed(message)) => {
+            let mut out = message;
+            out.push(b'\n');
+            write_stderr(out.as_slice());
+            1
+        }
+    }
+}
+
+/// Reads the arguments, then does what they ask.
+#[unconfined]
+fn execute() -> Result<(), Stop> {
+    let (options, action) = read_arguments()?;
+    match action {
+        Action::Help => return write_stdout(help()),
+        Action::Version => return write_stdout(version()),
+        Action::Run => {}
+    }
+    run_command(options)
+}
+
+/// Reads the whole command line.
+fn read_arguments() -> Result<(Options, Action), Stop> {
+    let mut options = Options::new();
+    let mut seen: Vec<Flag> = Vec::new();
+    let mut positional: usize = 0;
+    let mut only_positionals = false;
+    let mut arguments = match env::try_args() {
+        Ok(arguments) => arguments,
+        // The oracle's `env::args` aborts here; this rewrite refuses the argument instead.
+        Err(_) => {
+            return Err(Stop::Failed(code(b"Error: an argument is not valid UTF-8")));
+        }
+    };
+    arguments.next();
+    while let Some(argument) = arguments.next() {
+        let word = argument.as_str();
+        if !only_positionals && same(word, "--") {
+            only_positionals = true;
+            continue;
+        }
+        if !only_positionals && is_long(word) {
+            let (name, value) = split_long(word);
+            let flag = match name {
+                "--inline" => Flag::Inline,
+                "--raw-string" => Flag::RawString,
+                "--sort-keys" => Flag::SortKeys,
+                "--stream" => Flag::Stream,
+                "--validate" => Flag::Validate,
+                "--query" => Flag::QueryFile,
+                "--help" => return Ok((options, Action::Help)),
+                "--version" => return Ok((options, Action::Version)),
+                _ => return Err(Stop::Misused(unexpected_option(word, &seen, positional > 0))),
+            };
+            match value {
+                Some(value) => {
+                    if flag != Flag::QueryFile {
+                        return Err(Stop::Misused(unexpected_value(flag.long(), value, &seen)));
+                    }
+                    if value.is_empty() {
+                        return Err(Stop::Misused(value_required(Flag::QueryFile.long())));
+                    }
+                    set_query_file(&mut options, &mut seen, value)?;
+                }
+                None => {
+                    if flag == Flag::QueryFile {
+                        let value = next_value(&mut arguments)?;
+                        set_query_file(&mut options, &mut seen, value.as_str())?;
+                    } else {
+                        set_flag(flag, &mut options, &mut seen)?;
+                    }
+                }
+            }
+            continue;
+        }
+        if !only_positionals && is_short(word) {
+            let bytes = word.as_bytes();
+            let mut at = 1;
+            while at < bytes.len() {
+                let byte = bytes[at];
+                at += 1;
+                let flag = match byte {
+                    b'i' => Flag::Inline,
+                    b'r' => Flag::RawString,
+                    b'S' => Flag::SortKeys,
+                    b's' => Flag::Stream,
+                    b'v' => Flag::Validate,
+                    b'h' => return Ok((options, Action::Help)),
+                    b'V' => return Ok((options, Action::Version)),
+                    b'q' => {
+                        let rest = &word[at..];
+                        let value = if rest.is_empty() {
+                            next_value(&mut arguments)?
+                        } else {
+                            let mut text = String::new();
+                            text.push_str(rest);
+                            text
+                        };
+                        set_query_file(&mut options, &mut seen, value.as_str())?;
+                        break;
+                    }
+                    _ => {
+                        if byte < 0x80 {
+                            return Err(Stop::Misused(unexpected_short(byte, &seen, positional > 0)));
+                        }
+                        // An argument that is not ASCII names no flag.
+                        return Err(Stop::Misused(unexpected_option(word, &seen, positional > 0)));
+                    }
+                };
+                set_flag(flag, &mut options, &mut seen)?;
+            }
+            continue;
+        }
+        positional += 1;
+        if positional == 1 {
+            options.query = Some(argument);
+        } else if positional == 2 {
+            options.file = Some(argument);
+        } else {
+            return Err(Stop::Misused(unexpected_positional(word)));
+        }
+    }
+
+    // Conflicts are reported in the order the flags appeared, as clap reports them, and the usage
+    // line names the earlier one.
+    let mut left = 0;
+    while left < seen.len() {
+        let mut right = left + 1;
+        while right < seen.len() {
+            if conflict(seen[left], seen[right]) {
+                return Err(Stop::Misused(conflict_text(
+                    &seen,
+                    right,
+                    seen[left].long(),
+                    seen[right].long(),
+                    positional > 0,
+                )));
+            }
+            right += 1;
+        }
+        left += 1;
+    }
+
+    // `--validate` and `--query` take no query positional, so a lone positional is the data file.
+    if options.validate || options.query_file.is_some() {
+        if let Some(query) = options.query.take() {
+            match options.file.take() {
+                None => {
+                    options.file = Some(query);
+                }
+                Some(file) => {
+                    return Err(Stop::Misused(two_files(query.as_str(), file.as_str())));
+                }
+            }
+        }
+    }
+
+    if !options.validate && options.query_file.is_none() && options.query.is_none() {
+        return Err(Stop::Misused(missing_query(&seen)));
+    }
+    Ok((options, Action::Run))
+}
+
+/// Records a flag, refusing a second use of the same one.
+fn set_flag(flag: Flag, options: &mut Options, seen: &mut Vec<Flag>) -> Result<(), Stop> {
+    if seen.contains(&flag) {
+        return Err(Stop::Misused(repeated(flag.long())));
+    }
+    match flag {
+        Flag::Inline => options.inline = true,
+        Flag::RawString => options.raw_string = true,
+        Flag::SortKeys => options.sort_keys = true,
+        Flag::Stream => options.stream = true,
+        Flag::Validate => options.validate = true,
+        Flag::QueryFile => {}
+    }
+    seen.push(flag);
+    Ok(())
+}
+
+/// Records the query file, refusing a second `--query`.
+fn set_query_file(options: &mut Options, seen: &mut Vec<Flag>, value: &str) -> Result<(), Stop> {
+    if seen.contains(&Flag::QueryFile) {
+        return Err(Stop::Misused(repeated(Flag::QueryFile.long())));
+    }
+    let mut text = String::new();
+    text.push_str(value);
+    options.query_file = Some(text);
+    seen.push(Flag::QueryFile);
+    Ok(())
+}
+
+/// The next argument as a value, which may not look like another option.
+fn next_value<I: Iterator<Item = String>>(arguments: &mut I) -> Result<String, Stop> {
+    match arguments.next() {
+        Some(value) => {
+            let text = value.as_str();
+            if text == "--" || (text.len() > 1 && text.as_bytes()[0] == b'-') {
+                // clap refuses a value that could be an option; the argument is spent either way.
+                return Err(Stop::Misused(value_required(Flag::QueryFile.long())));
+            }
+            Ok(value)
+        }
+        None => Err(Stop::Misused(value_required(Flag::QueryFile.long()))),
+    }
+}
+
+/// Runs the command that the arguments name.
+#[unconfined]
+fn run_command(mut options: Options) -> Result<(), Stop> {
+    if options.validate {
+        // A streamed line is one document, which is what the oracle validates per line; a file is
+        // always read whole, and so is standard input without `--stream`.
+        if options.file.is_none() && options.stream {
+            return stream_validate();
+        }
+        let bytes = read_data(&options)?;
+        return validate(bytes.as_slice());
+    }
+    let mut query_text = String::new();
+    if options.query_file.is_some() {
+        let path = match &options.query_file {
+            Some(path) => path.as_str(),
+            None => "",
+        };
+        query_text = read_query_file(path)?;
+    } else if let Some(text) = options.query.take() {
+        query_text = text;
+    }
+    // A data file is always read whole, `--stream` or not.
+    if options.file.is_some() {
+        let path = match &options.file {
+            Some(path) => path.as_str(),
+            None => "",
+        };
+        let bytes = read_input_file(path)?;
+        return whole(bytes.as_slice(), query_text.as_str(), &options);
+    }
+    if options.stream {
+        return stream(query_text.as_str(), &options);
+    }
+    let bytes = read_stdin_whole()?;
+    whole(bytes.as_slice(), query_text.as_str(), &options)
+}
+
+/// Reads the data of a `--validate` run: the file when one is named, and otherwise standard input.
+#[unconfined]
+fn read_data(options: &Options) -> Result<Vec<u8>, Stop> {
+    match &options.file {
+        Some(path) => read_input_file(path.as_str()),
+        None => read_stdin_whole(),
+    }
+}
+
+/// What one byte did to the line under construction.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Feed {
+    /// The byte is payload.
+    Kept,
+    /// The line ended here: at this LF, or at the end of the input, which is where a last line
+    /// without an LF ends.
+    Ended,
+    /// The byte cannot be kept: the payload would pass [`MAX_INPUT`].
+    TooLong,
+}
+
+/// One streamed line under construction, under [`MAX_INPUT`] bytes of payload.
+///
+/// A line ends at an LF, and the CR of a CRLF is not part of it, so a CR is ambiguous: it is the
+/// delimiter's first half when an LF follows it, and payload otherwise. So a CR is held back
+/// instead of added, and the byte after it settles the matter — before an LF the CR is dropped,
+/// and before anything else, or at the end of the input, it is payload. Holding it back also means
+/// it is not charged to the cap while it waits: a payload of exactly [`MAX_INPUT`] bytes followed
+/// by CRLF is admitted, and the same payload with a CR after it inside a line that does not end
+/// there is one byte past the cap.
+pub struct Line {
+    /// The payload so far, without the CR that waits for the byte after it.
+    bytes: Vec<u8>,
+    /// Whether the last byte read was a CR, whose meaning the next byte decides.
+    pending_cr: bool,
+    /// The most payload bytes the line may hold.
+    limit: usize,
+}
+
+impl Line {
+    /// An empty line under [`MAX_INPUT`].
+    pub fn new() -> Line {
+        Line { bytes: Vec::new(), pending_cr: false, limit: MAX_INPUT }
+    }
+
+    /// An empty line under `limit` bytes, so a case can pin the framing without 16 MiB of text.
+    pub fn with_limit(limit: usize) -> Line {
+        Line { bytes: Vec::new(), pending_cr: false, limit: limit }
+    }
+
+    /// The most payload bytes this line may hold.
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// The payload of the line, as it stands, without the CR of a CRLF.
+    pub fn payload(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+
+    /// Forgets the line that ended, keeping the scratch for the next one.
+    pub fn clear(&mut self) {
+        self.bytes.clear();
+        self.pending_cr = false;
+    }
+
+    /// Feeds one byte, answering what it did to the line.
+    pub fn feed(&mut self, byte: u8) -> Feed {
+        if self.pending_cr {
+            self.pending_cr = false;
+            if byte == b'\n' {
+                // The CR was the delimiter's first half, so the line ends before it.
+                return Feed::Ended;
+            }
+            // The CR was payload after all, since the line did not end there; charge it first,
+            // then let this byte have its turn.
+            match self.keep(b'\r') {
+                Feed::Kept => {}
+                other => return other,
+            }
+        }
+        if byte == b'\n' {
+            return Feed::Ended;
+        }
+        if byte == b'\r' {
+            // Settled by the byte after it.
+            self.pending_cr = true;
+            return Feed::Kept;
+        }
+        self.keep(byte)
+    }
+
+    /// The end of the input: a CR still waiting here was payload, and answers whether a last line
+    /// without an LF is there to read.
+    pub fn eof(&mut self) -> Feed {
+        if self.pending_cr {
+            self.pending_cr = false;
+            match self.keep(b'\r') {
+                Feed::Kept => {}
+                other => return other,
+            }
+        }
+        if self.bytes.len() > 0 {
+            Feed::Ended
+        } else {
+            Feed::Kept
+        }
+    }
+
+    /// Adds one byte to the payload, if the cap has room for it.
+    fn keep(&mut self, byte: u8) -> Feed {
+        let total = match self.bytes.len().checked_add(1) {
+            Some(total) => total,
+            None => return Feed::TooLong,
+        };
+        if total > self.limit {
+            return Feed::TooLong;
+        }
+        self.bytes.push(byte);
+        Feed::Kept
+    }
+}
+
+/// Reads the next chunk of standard input, answering how many bytes it holds: 0 at the end.
+///
+/// The read is retried when a signal interrupts it, and any other failure is a failure of the run.
+#[unconfined]
+fn read_chunk(input: &mut io::Stdin, buffer: &mut [u8]) -> Result<usize, Stop> {
+    loop {
+        match input.read(buffer) {
+            Ok(count) => return Ok(count),
+            Err(error) => {
+                if error.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(Stop::Failed(io_failure(b"Failed to read standard input", error)));
+            }
+        }
+    }
+}
+
+/// Reads standard input a line at a time, validating each line as one document.
+///
+/// The verdict for a line is written before the next line is read, so a failing line keeps the
+/// verdicts of the lines before it. A verdict that the reader of standard output refuses ends the
+/// run where it stands, with the lines after it unread.
+#[unconfined]
+fn stream_validate() -> Result<(), Stop> {
+    let mut line = Line::new();
+    let mut input = io::stdin();
+    let mut buffer = [0u8; CHUNK];
+    loop {
+        let count = read_chunk(&mut input, &mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        let chunk = buffer.split_at(count).0;
+        let mut at = 0;
+        while at < chunk.len() {
+            let byte = chunk[at];
+            at += 1;
+            match line.feed(byte) {
+                Feed::Kept => {}
+                Feed::Ended => {
+                    validate(line.payload())?;
+                    line.clear();
+                }
+                Feed::TooLong => return Err(Stop::Failed(input_too_long())),
+            }
+        }
+    }
+    match line.eof() {
+        // A last line without an LF is still a line.
+        Feed::Ended => validate(line.payload()),
+        Feed::TooLong => Err(Stop::Failed(input_too_long())),
+        Feed::Kept => Ok(()),
+    }
+}
+
+/// Answers the oracle's two sentences about a document that `--validate` reads.
+#[unconfined]
+fn validate(bytes: &[u8]) -> Result<(), Stop> {
+    match json::parse(bytes) {
+        Ok(_) => write_stdout(b"Valid JSON file or content\n"),
+        Err(_) => Err(Stop::Failed(code(b"Invalid JSON file or content"))),
+    }
+}
+
+/// Reads a whole input of one or more documents, and renders every result.
+///
+/// Nothing reaches standard output until the last document has been read, selected and rendered.
+#[unconfined]
+fn whole(bytes: &[u8], query_text: &str, options: &Options) -> Result<(), Stop> {
+    let parsed = match query::parse(query_text) {
+        Ok(parsed) => parsed,
+        Err(error) => return Err(Stop::Failed(error.message(query_text))),
+    };
+    let text = match str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(_) => return Err(deserialize()),
+    };
+    // Every document is admitted before any of them is selected, so a document that breaks the
+    // grammar late in the input is the error, not a selection that failed before it. The oracle's
+    // split has the same shape. One arena is alive at a time here as well: each document is read
+    // and dropped before the next one starts.
+    let mut at = 0usize;
+    let mut documents = 0usize;
+    let mut admitted = json::Budget::new();
+    loop {
+        let mut probe = at;
+        while probe < text.len() && is_json_space(text.as_bytes()[probe]) {
+            probe += 1;
+        }
+        if probe >= text.len() {
+            break;
+        }
+        let (document, end) = match json::parse_one(text, at, &mut admitted) {
+            Ok(read) => read,
+            Err(error) => return Err(read_failure(error)),
+        };
+        if end <= at {
+            // A document always ends past where it starts; anything else is a failed read.
+            return Err(deserialize());
+        }
+        drop(document);
+        at = end;
+        documents += 1;
+    }
+    if documents == 0 {
+        return Err(deserialize());
+    }
+    // The second pass selects and renders, one document at a time, into the one output buffer.
+    // Its own budget admits the same nodes again, since it reads the same whole input again.
+    let mut renderer = Renderer::new(MAX_OUTPUT);
+    let mut selected = json::Budget::new();
+    at = 0;
+    while at < text.len() {
+        let mut probe = at;
+        while probe < text.len() && is_json_space(text.as_bytes()[probe]) {
+            probe += 1;
+        }
+        if probe >= text.len() {
+            break;
+        }
+        let (document, end) = match json::parse_one(text, at, &mut selected) {
+            Ok(read) => read,
+            Err(error) => return Err(read_failure(error)),
+        };
+        let selection = match select::select(&document, &parsed) {
+            Ok(selection) => selection,
+            Err(error) => {
+                return Err(Stop::Failed(select::diagnostic(&error, &document, MAX_OUTPUT)));
+            }
+        };
+        write_output(&mut renderer, &document, &selection, options)?;
+        at = end;
+    }
+    let output = renderer.finish();
+    write_stdout(output.as_bytes())
+}
+
+/// Reads standard input a line at a time, and writes each result before reading the next line.
+///
+/// A result that the reader of standard output refuses ends the run where it stands, with the
+/// lines after it unread.
+#[unconfined]
+fn stream(query_text: &str, options: &Options) -> Result<(), Stop> {
+    let mut parsed: Option<Query> = None;
+    let mut line = Line::new();
+    let mut input = io::stdin();
+    let mut buffer = [0u8; CHUNK];
+    loop {
+        let count = read_chunk(&mut input, &mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        let chunk = buffer.split_at(count).0;
+        let mut at = 0;
+        while at < chunk.len() {
+            let byte = chunk[at];
+            at += 1;
+            match line.feed(byte) {
+                Feed::Kept => {}
+                Feed::Ended => {
+                    process_line(line.payload(), &mut parsed, query_text, options)?;
+                    // The same scratch serves the next line.
+                    line.clear();
+                }
+                Feed::TooLong => return Err(Stop::Failed(input_too_long())),
+            }
+        }
+    }
+    match line.eof() {
+        // A last line without an LF is still a line.
+        Feed::Ended => process_line(line.payload(), &mut parsed, query_text, options),
+        Feed::TooLong => Err(Stop::Failed(input_too_long())),
+        Feed::Kept => Ok(()),
+    }
+}
+
+/// Reads one line as exactly one document, selected and rendered as one result.
+///
+/// The line is written once, after its document has succeeded, so a failure keeps the lines
+/// before it and writes nothing of its own. Its node budget is fresh, because a line is one
+/// transport unit and a whole input of its own; a line that holds no document, or that holds a
+/// second value after the first, fails. The oracle reads a line as a sequence, which `README.md`
+/// records.
+#[unconfined]
+fn process_line(
+    bytes: &[u8],
+    parsed: &mut Option<Query>,
+    query_text: &str,
+    options: &Options,
+) -> Result<(), Stop> {
+    if parsed.is_none() {
+        // An empty stream never parses the query, which is why it is success even for a bad one.
+        match query::parse(query_text) {
+            Ok(query) => *parsed = Some(query),
+            Err(error) => return Err(Stop::Failed(error.message(query_text))),
+        }
+    }
+    let query = match parsed.as_ref() {
+        Some(query) => query,
+        None => return Err(deserialize()),
+    };
+    let text = match str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(_) => return Err(deserialize()),
+    };
+    let mut budget = json::Budget::new();
+    let (document, end) = match json::parse_one(text, 0, &mut budget) {
+        Ok(read) => read,
+        Err(error) => return Err(read_failure(error)),
+    };
+    // One value per line: only whitespace may follow the document, and a blank line has none.
+    let mut tail = end;
+    while tail < text.len() && is_json_space(text.as_bytes()[tail]) {
+        tail += 1;
+    }
+    if tail < text.len() {
+        return Err(deserialize());
+    }
+    let selection = match select::select(&document, query) {
+        Ok(selection) => selection,
+        Err(error) => {
+            return Err(Stop::Failed(select::diagnostic(&error, &document, MAX_OUTPUT)));
+        }
+    };
+    let mut renderer = Renderer::new(MAX_OUTPUT);
+    write_output(&mut renderer, &document, &selection, options)?;
+    write_stdout(renderer.finish().as_bytes())
+}
+
+/// Renders one result inside the renderer's budget, followed by exactly one LF.
+fn write_output(
+    renderer: &mut Renderer,
+    document: &json::Document,
+    selection: &Selection,
+    options: &Options,
+) -> Result<(), Stop> {
+    let style = if options.inline { Style::Compact } else { Style::Pretty };
+    if options.raw_string && !options.inline {
+        if let Some(text) = selection.raw_text(document) {
+            // A raw string is written as its own text, without the LFs it ends with, so the
+            // result ends with the one LF this line adds.
+            let bytes = text.as_bytes();
+            let mut end = bytes.len();
+            while end > 0 && bytes[end - 1] == b'\n' {
+                end -= 1;
+            }
+            if renderer.raw(&text[..end]).is_err() {
+                return Err(output_too_long());
+            }
+            if renderer.literal("\n").is_err() {
+                return Err(output_too_long());
+            }
+            return Ok(());
+        }
+    }
+    if select::write(renderer, document, selection, style, options.sort_keys).is_err() {
+        return Err(output_too_long());
+    }
+    if renderer.literal("\n").is_err() {
+        return Err(output_too_long());
+    }
+    Ok(())
+}
+
+/// Reads a data file whole, [`MAX_INPUT`] bytes at most.
+#[unconfined]
+fn read_input_file(path: &str) -> Result<Vec<u8>, Stop> {
+    read_file_bounded(path, MAX_INPUT, input_too_long())
+}
+
+/// Reads the query file, [`query::MAX_QUERY_BYTES`] bytes at most, as UTF-8.
+#[unconfined]
+fn read_query_file(path: &str) -> Result<String, Stop> {
+    let bytes = read_file_bounded(path, query::MAX_QUERY_BYTES, query_too_long())?;
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok(text),
+        Err(_) => Err(Stop::Failed(code(b"Query file is not valid UTF-8"))),
+    }
+}
+
+/// Reads a file whole in bounded chunks, refusing more than `cap` bytes.
+#[unconfined]
+fn read_file_bounded(path: &str, cap: usize, too_long: Vec<u8>) -> Result<Vec<u8>, Stop> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) => return Err(Stop::Failed(file_failure(path, error))),
+    };
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut buffer = [0u8; CHUNK];
+    loop {
+        let count = match file.read(&mut buffer) {
+            Ok(count) => count,
+            Err(error) => {
+                if error.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(Stop::Failed(file_failure(path, error)));
+            }
+        };
+        if count == 0 {
+            break;
+        }
+        let chunk = buffer.split_at(count).0;
+        let total = match bytes.len().checked_add(chunk.len()) {
+            Some(total) => total,
+            None => return Err(Stop::Failed(too_long)),
+        };
+        if total > cap {
+            return Err(Stop::Failed(too_long));
+        }
+        bytes.extend_from_slice(chunk);
+    }
+    Ok(bytes)
+}
+
+/// Reads standard input whole, [`MAX_INPUT`] bytes at most.
+#[unconfined]
+fn read_stdin_whole() -> Result<Vec<u8>, Stop> {
+    let mut input = io::stdin();
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut buffer = [0u8; CHUNK];
+    loop {
+        let count = read_chunk(&mut input, &mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        let chunk = buffer.split_at(count).0;
+        let total = match bytes.len().checked_add(chunk.len()) {
+            Some(total) => total,
+            None => return Err(Stop::Failed(input_too_long())),
+        };
+        if total > MAX_INPUT {
+            return Err(Stop::Failed(input_too_long()));
+        }
+        bytes.extend_from_slice(chunk);
+    }
+    Ok(bytes)
+}
+
+/// Whether a byte is JSON whitespace, which separates documents of a whole input.
+fn is_json_space(byte: u8) -> bool {
+    byte == b' ' || byte == b'\n' || byte == b'\t' || byte == b'\r'
+}
+
+/// Whether a word may be a long option.
+fn is_long(word: &str) -> bool {
+    let bytes = word.as_bytes();
+    bytes.len() > 2 && bytes[0] == b'-' && bytes[1] == b'-'
+}
+
+/// Whether a word may be a bundle of short options, or a short option with its value attached.
+fn is_short(word: &str) -> bool {
+    let bytes = word.as_bytes();
+    bytes.len() > 1 && bytes[0] == b'-' && bytes[1] != b'-'
+}
+
+/// A long option's name and the value attached with `=`.
+fn split_long(word: &str) -> (&str, Option<&str>) {
+    let bytes = word.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'=' {
+            return (&word[..at], Some(&word[at + 1..]));
+        }
+        at += 1;
+    }
+    (word, None)
+}
+
+/// Whether two words are the same bytes.
+fn same(word: &str, expected: &str) -> bool {
+    word == expected
+}
+
+/// The message for a failed selection input, which is the oracle's.
+fn deserialize() -> Stop {
+    Stop::Failed(code(b"Failed to deserialize the JSON data"))
+}
+
+/// The failure for a document that the reader refused.
+///
+/// The three number forms that the reader cannot hold name themselves, so each has a sentence of
+/// its own and none of them is the generic one; a byte that breaks the grammar, a document past a
+/// cap and every other reason keep the generic sentence. A selection and a streamed line report
+/// the same way, while `--validate` answers its own two sentences.
+fn read_failure(error: json::ParseError) -> Stop {
+    match error {
+        json::ParseError::FloatNumber => unsupported(b"a fraction or an exponent is not an integer"),
+        json::ParseError::NegativeZero => unsupported(b"-0 is not an integer"),
+        json::ParseError::IntegerOutOfRange => unsupported(b"an integer past the i64 and u64 range"),
+        _ => deserialize(),
+    }
+}
+
+/// The message for a number form that the reader does not hold, which is its own sentence.
+fn unsupported(form: &[u8]) -> Stop {
+    let mut out = code(b"Failed to deserialize the JSON data: ");
+    out.extend_from_slice(form);
+    Stop::Failed(out)
+}
+
+/// The message for output that the renderer's budget refuses.
+fn output_too_long() -> Stop {
+    // Kept in step with `MAX_OUTPUT`.
+    Stop::Failed(code(b"Output is longer than 33554432 bytes"))
+}
+
+/// The message for input past [`MAX_INPUT`].
+fn input_too_long() -> Vec<u8> {
+    // Kept in step with `MAX_INPUT`.
+    code(b"Input is longer than 16777216 bytes")
+}
+
+/// The message for a query file past [`query::MAX_QUERY_BYTES`].
+fn query_too_long() -> Vec<u8> {
+    // Kept in step with `query::MAX_QUERY_BYTES`.
+    code(b"Query is longer than 16384 bytes")
+}
+
+/// The message for a read failure, with the operating system's own sentence.
+fn io_failure(context: &[u8], error: io::Error) -> Vec<u8> {
+    let mut out = code(context);
+    out.extend_from_slice(b": ");
+    let text = format!("{}", error);
+    out.extend_from_slice(text.as_bytes());
+    out
+}
+
+/// The message for a file that cannot be read, in the oracle's `anyhow` layout.
+fn file_failure(path: &str, error: io::Error) -> Vec<u8> {
+    let mut out = code(b"Error: Failed to read from file ");
+    out.extend_from_slice(path.as_bytes());
+    out.extend_from_slice(b"\n\nCaused by:\n    ");
+    let text = format!("{}", error);
+    out.extend_from_slice(text.as_bytes());
+    out
+}
+
+/// Writes bytes to standard output, answering a failure.
+///
+/// The write is direct, through file descriptor 1, and the standard library's `write_all` retries an
+/// interrupted call and refuses a write that makes no progress. A broken pipe is not a failure: the
+/// reader has gone, which is how the oracle treats it. It answers [`Stop::Finished`], so the run
+/// stops at that write and reads no more of standard input.
+#[unconfined]
+fn write_stdout(bytes: &[u8]) -> Result<(), Stop> {
+    match io::write_all(1, bytes) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            if error.kind() == ErrorKind::BrokenPipe {
+                return Err(Stop::Finished);
+            }
+            Err(Stop::Failed(io_failure(b"Failed to write standard output", error)))
+        }
+    }
+}
+
+/// Writes bytes to standard error, ignoring a write that fails.
+#[unconfined]
+fn write_stderr(bytes: &[u8]) {
+    let _ = io::write_all(2, bytes);
+}
+
+/// A message's bytes.
+fn code(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(bytes);
+    out
+}
+
+/// clap's message for a flag that is used twice.
+fn repeated(name: &str) -> Vec<u8> {
+    let mut out = code(b"error: the argument '");
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(b"' cannot be used multiple times\n\n");
+    out.extend_from_slice(usage_all());
+    out.extend_from_slice(b"\n\nFor more information, try '--help'.\n");
+    out
+}
+
+/// clap's message for two flags that may not be used together.
+///
+/// The usage line names every flag that was given except the rejected one, in the order they
+/// appeared, which is what clap prints for `-iS -v` and for `-v -s -i` alike.
+fn conflict_text(
+    seen: &Vec<Flag>,
+    rejected: usize,
+    first: &str,
+    second: &str,
+    query_supplied: bool,
+) -> Vec<u8> {
+    let mut out = code(b"error: the argument '");
+    out.extend_from_slice(first.as_bytes());
+    out.extend_from_slice(b"' cannot be used with '");
+    out.extend_from_slice(second.as_bytes());
+    out.extend_from_slice(b"'\n\nUsage: jql");
+    let mut index = 0;
+    while index < seen.len() {
+        if index != rejected {
+            out.push(b' ');
+            out.extend_from_slice(seen[index].long().as_bytes());
+        }
+        index += 1;
+    }
+    out.push(b' ');
+    out.extend_from_slice(query_slot(query_supplied));
+    out.extend_from_slice(b" [OPTIONAL_FILE]\n\nFor more information, try '--help'.\n");
+    out
+}
+
+/// The query slot of a usage line: required once a positional was given.
+fn query_slot(query_supplied: bool) -> &'static [u8] {
+    if query_supplied {
+        b"<QUERY>"
+    } else {
+        b"[QUERY]"
+    }
+}
+
+/// clap's message for a missing `--query` value.
+fn value_required(name: &str) -> Vec<u8> {
+    let mut out = code(b"error: a value is required for '");
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(b"' but none was supplied\n\nFor more information, try '--help'.\n");
+    out
+}
+
+/// clap's message for an option that names nothing.
+fn unexpected_option(word: &str, seen: &Vec<Flag>, query_supplied: bool) -> Vec<u8> {
+    let mut out = unexpected_head(word);
+    if seen.is_empty() {
+        // Nothing was given before it, so clap offers its general form.
+        out.extend_from_slice(usage_all());
+        out.extend_from_slice(b"\n\nFor more information, try '--help'.\n");
+        return out;
+    }
+    out.extend_from_slice(b"Usage: jql");
+    let mut index = 0;
+    while index < seen.len() {
+        out.push(b' ');
+        out.extend_from_slice(seen[index].long().as_bytes());
+        index += 1;
+    }
+    out.push(b' ');
+    out.extend_from_slice(query_slot(query_supplied));
+    out.extend_from_slice(b" [OPTIONAL_FILE]\n\nFor more information, try '--help'.\n");
+    out
+}
+
+/// clap's message for one positional too many.
+///
+/// clap prints its generic usage line here, and not the flags that came before.
+fn unexpected_positional(word: &str) -> Vec<u8> {
+    let mut out = unexpected_head(word);
+    out.extend_from_slice(usage_all());
+    out.extend_from_slice(b"\n\nFor more information, try '--help'.\n");
+    out
+}
+
+/// The first half of an `unexpected argument` message, with clap's tip for an option-looking word.
+fn unexpected_head(word: &str) -> Vec<u8> {
+    let mut out = code(b"error: unexpected argument '");
+    out.extend_from_slice(word.as_bytes());
+    out.extend_from_slice(b"' found\n\n");
+    if word.len() > 0 && word.as_bytes()[0] == b'-' {
+        out.extend_from_slice(b"  tip: to pass '");
+        out.extend_from_slice(word.as_bytes());
+        out.extend_from_slice(b"' as a value, use '-- ");
+        out.extend_from_slice(word.as_bytes());
+        out.extend_from_slice(b"'\n\n");
+    }
+    out
+}
+
+/// clap's message for an unknown byte of a short bundle.
+fn unexpected_short(byte: u8, seen: &Vec<Flag>, query_supplied: bool) -> Vec<u8> {
+    let mut word = code(b"-");
+    word.push(byte);
+    let text = match str::from_utf8(word.as_slice()) {
+        Ok(text) => text,
+        Err(_) => "",
+    };
+    unexpected_option(text, seen, query_supplied)
+}
+
+/// clap's message for a value where a flag takes none.
+///
+/// With another flag already given, clap renders the required group instead of the flag alone.
+fn unexpected_value(name: &str, value: &str, seen: &Vec<Flag>) -> Vec<u8> {
+    let mut out = code(b"error: unexpected value '");
+    out.extend_from_slice(value.as_bytes());
+    out.extend_from_slice(b"' for '");
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(b"' found; no more were expected\n\nUsage: jql ");
+    if seen.is_empty() || name == Flag::Validate.long() {
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(b" [QUERY] [OPTIONAL_FILE]\n\nFor more information, try '--help'.\n");
+        return out;
+    }
+    out.extend_from_slice(
+        b"<QUERY|OPTIONAL_FILE|--inline|--query <FILE>|--raw-string|--sort-keys|--stream|--validate>\n\nFor more information, try '--help'.\n",
+    );
+    out
+}
+
+/// clap's message for a command line with no query, naming the flags that were given.
+fn missing_query(seen: &Vec<Flag>) -> Vec<u8> {
+    let mut out = code(b"error: the following required arguments were not provided:\n  <QUERY>\n\nUsage: jql");
+    let mut index = 0;
+    while index < seen.len() {
+        out.push(b' ');
+        out.extend_from_slice(seen[index].long().as_bytes());
+        index += 1;
+    }
+    out.extend_from_slice(b" <QUERY> [OPTIONAL_FILE]\n\nFor more information, try '--help'.\n");
+    out
+}
+
+/// clap's message for two positionals where only one file is read.
+fn two_files(first: &str, second: &str) -> Vec<u8> {
+    let mut out = code(b"error: '");
+    out.extend_from_slice(first.as_bytes());
+    out.extend_from_slice(b"' and '");
+    out.extend_from_slice(second.as_bytes());
+    out.extend_from_slice(
+        b"' were both provided, but only one file is read with --validate or --query\n\n",
+    );
+    out.extend_from_slice(usage_all());
+    out.extend_from_slice(b"\n\nFor more information, try '--help'.\n");
+    out
+}

@@ -1,0 +1,53 @@
+#![targets("x86_64-linux")]
+
+//! `jql`: a bounded query engine over structured records, in Rattle.
+//!
+//! `json` reads one UTF-8 byte buffer into a document of bounded size, one value at a time,
+//! `json_string` decodes and escapes the text of its strings, and `render` writes a value back out
+//! under a byte budget. `bounds` holds every fact the other modules call: the cursor's step, the
+//! node and depth caps, the step and selection budgets, the render budget, and the order, length and
+//! steps of a range. The build proves each contract and every call that uses one, so the parser's
+//! and the selector's guards are those contracts themselves.
+//!
+//! `query` reads the comma-separated paths of the query language under a byte cap and a step cap,
+//! and `select` applies them to the unchanged root of a document without copying a subtree; both
+//! keep the oracle's own diagnostics for a missing key, a bad index, a wrong type and a range past
+//! the end. `cli` reads the oracle's flags and positionals, reads a file or a stream, and writes
+//! every result through the same bounded renderer, and `main` hands the process to it: status 0 for
+//! success, 1 for a failure and 2 for a misuse.
+//!
+//! What the contracts do not reach -- the codec's round trip, the selector's correspondence to a
+//! path, the command line's layout -- is pinned by the tests and by `tests/differential.py`, and
+//! `README.md` says which is which.
+//!
+//! The crate root is plain Rattle, so `main` says that it does IO; the modules are in the Rust
+//! dialect, where the build proves their safety and leaves no goal to a handwritten proof.
+
+mod bounds;
+
+mod cli;
+
+mod json;
+
+mod json_string;
+
+mod query;
+
+mod render;
+
+mod select;
+
+#[cfg(test)]
+mod query_tests;
+
+#[cfg(test)]
+mod select_tests;
+
+#[cfg(test)]
+mod tests;
+
+/// Runs the command line: status 0 for success, 1 for a failure, 2 for a misuse.
+#[unconfined]
+fn main() -> u8 {
+    cli::run()
+}

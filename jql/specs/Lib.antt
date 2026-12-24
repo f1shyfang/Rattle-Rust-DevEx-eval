@@ -1,0 +1,50 @@
+-- The definitions that the contracts of `bounds` use.
+--
+-- They are the same shape as the bodies that state them, which is what lets the default tactic
+-- close the goal: `cond` on a strict comparison, as the scaffold's `smaller` was.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, ◌||◌
+
+-- The caps, as the numbers the contracts compare against.
+abbrev pub max_nodes : ℕ
+max_nodes = 250000
+
+abbrev pub max_depth : ℕ
+max_depth = 64
+
+abbrev pub max_render_bytes : ℕ
+max_render_bytes = 33554432
+
+abbrev pub max_query_bytes : ℕ
+max_query_bytes = 16384
+
+abbrev pub max_query_steps : ℕ
+max_query_steps = 1024
+
+abbrev pub max_selected : ℕ
+max_selected = 1048576
+
+-- The largest index a span may end at: one below the largest number, so `last + 1` cannot leave it.
+abbrev pub max_index : ℕ
+max_index = 18446744073709551615
+
+-- The lower and higher of two endpoints.
+abbrev pub lower : ℕ → ℕ → ℕ
+lower x y = cond (ltb x y) x y
+
+abbrev pub higher : ℕ → ℕ → ℕ
+higher x y = cond (ltb x y) y x
+
+-- The bytes that may follow a value that does not end itself: JSON's four whitespace bytes, and the
+-- punctuation that shows where the next value starts.
+abbrev pub follows_scalar : ℕ → Bool
+follows_scalar byte =
+    eqb byte 0x20 || eqb byte 0x0a || eqb byte 0x09 || eqb byte 0x0d
+    || eqb byte 0x22 || eqb byte 0x5b || eqb byte 0x5d || eqb byte 0x7b || eqb byte 0x7d
+    || eqb byte 0x2c || eqb byte 0x3a
+
+-- The code point that a high surrogate and the low one after it name.
+abbrev pub joined : (high low : ℕ) → ℕ
+joined high low = 0x10000 + (high - 0xd800) * 1024 + (low - 0xdc00)

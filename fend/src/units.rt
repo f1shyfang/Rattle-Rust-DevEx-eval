@@ -1,0 +1,1207 @@
+#![dialect(Rattle)]
+
+//! Units, dimensions and quantities.
+//!
+//! # The model
+//!
+//! A [`Quantity`] is a canonical SI magnitude, a dimension vector and a display unit:
+//!
+//! * `mag` is the value in SI base units, as an exact [`Num`] fraction: metres, kilograms and
+//!   seconds. `1 ft` is `381/1250`, and `1 min` is `60`.
+//! * `dims` is a [`Dimension`], the three exponents `(length, mass, time)`, each within
+//!   [`DIM_LIMIT`]. Multiplication adds them, division subtracts them and a power scales them, so a
+//!   quantity's dimension is what its arithmetic does to it.
+//! * `display` is a [`Display`]: the unit text that the answer is shown in. It carries no magnitude
+//!   of its own; a conversion changes only this field, because the canonical magnitude is already
+//!   the physical value. `1 m in cm` keeps `1` and shows it as `cm`, whose scale is `1/100`, so the
+//!   text is `100 cm`.
+//!
+//! Every quantity is built by [`Quantity::make`], which checks that the display's own dimension is
+//! the value's dimension. A mismatch is [`UnitError::DimensionMismatch`], a value, not a wrong
+//! rendering. That check is what makes the display field safe to compose: an operation proposes a
+//! display, and a display that does not fit the dimensions it is offered for is refused.
+//!
+//! # The scale table
+//!
+//! [`unit_of`] is the table: one exact fraction and one dimension vector per name. It is exact, with
+//! no float anywhere, so `1 in` is `127/5000` m and `1 ft` is `381/1250` m to the last digit:
+//!
+//! | Name | Scale in SI base units | Dimension |
+//! |---|---|---|
+//! | `m`, `meter`, `metre` | `1` | length |
+//! | `cm`, `centimeter(s)`, `centimetre(s)` | `1/100` | length |
+//! | `km`, `kilometer(s)`, `kilometre(s)` | `1000` | length |
+//! | `mm`, `millimeter(s)`, `millimetre(s)` | `1/1000` | length |
+//! | `in`, `inch`, `inches` | `127/5000` | length |
+//! | `ft` | `381/1250` | length |
+//! | `foot`, `feet` | `381/1250` | length |
+//! | `g`, `gram(s)` | `1/1000` | mass |
+//! | `kg`, `kilogram(s)` | `1` | mass |
+//! | `s`, `sec(s)`, `second(s)` | `1` | time |
+//! | `min`, `minute(s)` | `60` | time |
+//! | `h`, `hr(s)`, `hour(s)` | `3600` | time |
+//!
+//! Every numerator and denominator in that table is a product of the primes 2, 3, 5 and 127:
+//! `1000 = 2^3 * 5^3`, `5000 = 2^3 * 5^4`, `381 = 3 * 127`, `60 = 2^2 * 3 * 5` and
+//! `3600 = 2^4 * 3^2 * 5^2`. A display's scale is therefore computed from signed exponents of those
+//! four primes, added and cancelled before any canonical part is formed, so a compound target such
+//! as `(km*mm)^7` has scale one without a staged `1000^7`.
+//!
+//! # What is bounded
+//!
+//! A dimension exponent is at most [`DIM_LIMIT`] = 32 in magnitude, and so is the exponent of a
+//! display factor. A sum of two exponents is at most 64 and a product at most 1024, both inside the
+//! `i32` that holds them, and anything outside the bound is a typed error rather than a wrapped
+//! exponent. A display is an ordered list of named factors, one per unit the target writes. The list
+//! itself has no cap, but computing its scale refuses more than [`MAX_DISPLAY_FACTORS`] of them: a
+//! target factor costs at least one token and the lexer caps a source at 1024 tokens, so a parsed
+//! target is far below the cap, and the cap is what bounds the checked `i32` prime exponents of
+//! [`Display::factor`]. So `1 m*kg*s to cm*g*min` is a target like any other, and its three factors
+//! are printed in the order it wrote them.
+//!
+//! Everything here is `#[total]`: it ends, it does not panic, its only numeric calls are `Num`'s,
+//! and a refusal is a variant of [`UnitError`]. `README.md` says what the contracts claim and what
+//! they leave to the tests.
+
+use crate::number::{Num, NumError, LIMIT};
+
+// A contract cannot name a type that the file declares, so the clauses below bind the crate's own
+// types, as `specs/` sees them.
+ghost {
+    from Rattle.fend.types use
+        number-Num as Num,
+        units-Dimension as Dimension,
+        units-Display as Display,
+        units-Name as Name,
+        units-Quantity as Quantity,
+        units-UnitError as UnitError
+};
+
+/// The largest magnitude of a dimension exponent or of a display exponent.
+pub const DIM_LIMIT: i32 = 32;
+
+/// The most factors that a display may hold when its scale is computed.
+///
+/// A target factor costs at least one token and the lexer caps a source at 1024 tokens, so a parsed
+/// target is far below this. The cap is what gives the prime exponents of [`Display::factor`] their
+/// bound: each factor contributes at most 64 times its exponent to each prime, so a display inside
+/// the cap cannot overflow the `i32` sums, and a display outside it is refused rather than added
+/// with a wrapped total.
+pub const MAX_DISPLAY_FACTORS: usize = 1024;
+
+/// The most divisions that factoring one table scale can need, and the most multiplications that
+/// forming one canonical part can need: `2^64` is above `LIMIT`, so no part inside the bound holds
+/// more.
+const PRIME_STEPS: usize = 64;
+
+/// What can go wrong while a unit is read, composed or shown, as a value, not a panic.
+#[derive(Copy, Clone, Drop)]
+pub enum UnitError {
+    /// A dimension exponent would leave `[-DIM_LIMIT, DIM_LIMIT]`.
+    DimensionOutOfRange,
+    /// A display exponent would leave `[-DIM_LIMIT, DIM_LIMIT]`.
+    ExponentOutOfRange,
+    /// A conversion named a different dimension, including for a zero value.
+    IncompatibleUnits,
+    /// A display's own dimension was not the dimension of the value it was offered for.
+    DimensionMismatch,
+    /// A numeric operation answered its own typed error.
+    Numeric(NumError),
+}
+
+// ------------------------------------------------------------------------------------------------
+// The dimension vector
+
+/// A dimension vector: the exponents of length, mass and time.
+///
+/// The invariant says that each exponent is within [`DIM_LIMIT`] in magnitude, so the sum of two
+/// exponents is below 65 and the product of two is below 1025: neither leaves the `i32` that holds
+/// it, which is what lets `mul`, `div` and `pow` be checked arithmetic rather than wrapping
+/// arithmetic. Their successful results are also the mathematical coordinate sums, differences and
+/// products, which is what `shift` and `stretch` promise below.
+#[derive(Copy, Clone, Drop)]
+pub struct Dimension {
+    length: i32,
+    mass: i32,
+    time: i32,
+    ghost length_bounded: { specs.exp_bounded length },
+    ghost mass_bounded: { specs.exp_bounded mass },
+    ghost time_bounded: { specs.exp_bounded time },
+}
+
+impl Dimension {
+    /// The dimensionless vector `(0, 0, 0)`: the dimension of a plain number.
+    #[total]
+    pub fn scalar() -> Dimension
+        ensures { specs.scalar_dim result.length result.mass result.time }
+    {
+        Dimension { length: 0, mass: 0, time: 0 }
+    }
+
+    /// The vector `(1, 0, 0)`, the dimension of every length unit here.
+    #[total]
+    pub fn length() -> Dimension {
+        Dimension { length: 1, mass: 0, time: 0 }
+    }
+
+    /// The vector `(0, 1, 0)`, the dimension of a mass unit.
+    #[total]
+    pub fn mass() -> Dimension {
+        Dimension { length: 0, mass: 1, time: 0 }
+    }
+
+    /// The vector `(0, 0, 1)`, the dimension of a time unit.
+    #[total]
+    pub fn time() -> Dimension {
+        Dimension { length: 0, mass: 0, time: 1 }
+    }
+
+    /// A vector from three exponents, refused when one leaves the bound.
+    #[total]
+    pub fn new(length: i32, mass: i32, time: i32) -> Result<Dimension, UnitError>
+        ensures { (vector : Dimension) → result ≡ Ok vector → vector.length ≡ length }
+        ensures { (vector : Dimension) → result ≡ Ok vector → vector.mass ≡ mass }
+        ensures { (vector : Dimension) → result ≡ Ok vector → vector.time ≡ time }
+    {
+        if length > DIM_LIMIT || length < -DIM_LIMIT {
+            return Err(UnitError::DimensionOutOfRange);
+        }
+        if mass > DIM_LIMIT || mass < -DIM_LIMIT {
+            return Err(UnitError::DimensionOutOfRange);
+        }
+        if time > DIM_LIMIT || time < -DIM_LIMIT {
+            return Err(UnitError::DimensionOutOfRange);
+        }
+        Ok(Dimension { length, mass, time })
+    }
+
+    /// The length exponent.
+    #[total]
+    pub fn length_of(self) -> i32
+        ensures { specs.exp_bounded result }
+    {
+        self.length
+    }
+
+    /// The mass exponent.
+    #[total]
+    pub fn mass_of(self) -> i32
+        ensures { specs.exp_bounded result }
+    {
+        self.mass
+    }
+
+    /// The time exponent.
+    #[total]
+    pub fn time_of(self) -> i32
+        ensures { specs.exp_bounded result }
+    {
+        self.time
+    }
+
+    /// Whether all three exponents are zero: the dimension of a plain number.
+    #[total]
+    pub fn is_scalar(self) -> bool {
+        self.length == 0 && self.mass == 0 && self.time == 0
+    }
+
+    /// Whether two vectors are the same dimension, exponent by exponent.
+    #[total]
+    pub fn same(self, other: Dimension) -> bool {
+        self.length == other.length && self.mass == other.mass && self.time == other.time
+    }
+
+    /// The sum of two exponents, refused when it leaves the bound.
+    ///
+    /// A successful answer is exactly `one + other` as an integer, not merely some value inside the
+    /// bound; `mul` and `div` inherit that per coordinate.
+    ///
+    /// Both arguments are bounded, so their sum is between `-64` and `64` and the addition cannot
+    /// leave an `i32`; a sum outside [`DIM_LIMIT`] is the typed refusal.
+    #[total]
+    fn shift(one: i32, other: i32) -> Result<i32, UnitError>
+        requires { specs.exp_bounded one }
+        requires { specs.exp_bounded other }
+        ensures { (value : ℤ) → result ≡ Ok value → value ≡ one +ℤ other }
+    {
+        let sum = one + other;
+        if sum > DIM_LIMIT {
+            return Err(UnitError::DimensionOutOfRange);
+        }
+        if sum < -DIM_LIMIT {
+            return Err(UnitError::DimensionOutOfRange);
+        }
+        Ok(sum)
+    }
+
+    /// One exponent times a bounded factor, refused when the product leaves the bound.
+    #[total]
+    fn stretch(one: i32, factor: i32) -> Result<i32, UnitError>
+        requires { specs.exp_bounded one }
+        requires { specs.exp_bounded factor }
+        ensures { (value : ℤ) → result ≡ Ok value → value ≡ one *ℤ factor }
+    {
+        let product = one * factor;
+        if product > DIM_LIMIT {
+            return Err(UnitError::DimensionOutOfRange);
+        }
+        if product < -DIM_LIMIT {
+            return Err(UnitError::DimensionOutOfRange);
+        }
+        Ok(product)
+    }
+
+    /// The dimension of a product: the exponents added.
+    #[total]
+    pub fn mul(self, other: Dimension) -> Result<Dimension, UnitError>
+        ensures {
+            (vector : Dimension) → result ≡ Ok vector
+                → specs.same_dim vector.length vector.mass vector.time
+                    (self.length +ℤ other.length) (self.mass +ℤ other.mass)
+                    (self.time +ℤ other.time)
+        }
+    {
+        let length = Dimension::shift(self.length, other.length)?;
+        let mass = Dimension::shift(self.mass, other.mass)?;
+        let time = Dimension::shift(self.time, other.time)?;
+        Dimension::new(length, mass, time)
+    }
+
+    /// The dimension of a quotient: the exponents subtracted.
+    #[total]
+    pub fn div(self, other: Dimension) -> Result<Dimension, UnitError>
+        ensures {
+            (vector : Dimension) → result ≡ Ok vector
+                → specs.same_dim vector.length vector.mass vector.time
+                    (self.length -ℤ other.length) (self.mass -ℤ other.mass)
+                    (self.time -ℤ other.time)
+        }
+    {
+        let length = Dimension::shift(self.length, -other.length)?;
+        let mass = Dimension::shift(self.mass, -other.mass)?;
+        let time = Dimension::shift(self.time, -other.time)?;
+        Dimension::new(length, mass, time)
+    }
+
+    /// The dimension of a power: every exponent scaled by the exponent, which must be bounded.
+    #[total]
+    pub fn pow(self, exponent: i32) -> Result<Dimension, UnitError>
+        requires { specs.exp_bounded exponent }
+        ensures {
+            (vector : Dimension) → result ≡ Ok vector
+                → specs.same_dim vector.length vector.mass vector.time
+                    (self.length *ℤ exponent) (self.mass *ℤ exponent)
+                    (self.time *ℤ exponent)
+        }
+    {
+        let length = Dimension::stretch(self.length, exponent)?;
+        let mass = Dimension::stretch(self.mass, exponent)?;
+        let time = Dimension::stretch(self.time, exponent)?;
+        Dimension::new(length, mass, time)
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// The scale table
+
+/// One name in the scale table, keyed by the spelling that it is shown with.
+///
+/// The variants are display spellings, not aliases: `meter` and `metre` are two names with the same
+/// scale and dimension, so `1 meters` is shown as `1 meter` and `1 metres` as `1 metre`, which is
+/// what the Rust fend prints.
+#[derive(Copy, Clone, Drop)]
+pub enum Name {
+    M,
+    Meter,
+    Metre,
+    Cm,
+    Centimeter,
+    Centimetre,
+    Km,
+    Kilometer,
+    Kilometre,
+    Mm,
+    Millimeter,
+    Millimetre,
+    Inch,
+    Ft,
+    Foot,
+    G,
+    Gram,
+    Kg,
+    Kilogram,
+    S,
+    Sec,
+    Second,
+    Min,
+    Minute,
+    H,
+    Hr,
+    Hour,
+}
+
+impl Name {
+    /// Whether two names are the same spelling.
+    #[total]
+    pub fn same(self, other: Name) -> bool {
+        self as u8 == other as u8
+    }
+}
+
+/// A unit: its dimension and its exact scale as a fraction of the SI base unit.
+#[derive(Copy, Clone, Drop)]
+pub struct Unit {
+    dims: Dimension,
+    factor: Num,
+}
+
+impl Unit {
+    /// The unit's dimension.
+    #[total]
+    pub fn dims(self) -> Dimension {
+        self.dims
+    }
+
+    /// The unit's scale, as an exact fraction of one SI base unit.
+    #[total]
+    pub fn factor(self) -> Num {
+        self.factor
+    }
+}
+
+/// A unit of the table.
+#[total]
+fn scale(dims: Dimension, mag: u128, den: u128) -> Result<Unit, UnitError> {
+    match Num::from_parts(false, mag, den) {
+        Ok(factor) => Ok(Unit { dims, factor }),
+        Err(error) => Err(UnitError::Numeric(error)),
+    }
+}
+
+/// The unit that a name has: its exact scale and its dimension.
+///
+/// This is the table in the file's documentation. Every entry is a fraction of a `u128` pair, so
+/// `381/1250` m is the value of `1 ft` and no decimal is involved anywhere.
+#[total]
+pub fn unit_of(name: Name) -> Result<Unit, UnitError> {
+    match name {
+        Name::M => scale(Dimension::length(), 1, 1),
+        Name::Meter => scale(Dimension::length(), 1, 1),
+        Name::Metre => scale(Dimension::length(), 1, 1),
+        Name::Cm => scale(Dimension::length(), 1, 100),
+        Name::Centimeter => scale(Dimension::length(), 1, 100),
+        Name::Centimetre => scale(Dimension::length(), 1, 100),
+        Name::Km => scale(Dimension::length(), 1000, 1),
+        Name::Kilometer => scale(Dimension::length(), 1000, 1),
+        Name::Kilometre => scale(Dimension::length(), 1000, 1),
+        Name::Mm => scale(Dimension::length(), 1, 1000),
+        Name::Millimeter => scale(Dimension::length(), 1, 1000),
+        Name::Millimetre => scale(Dimension::length(), 1, 1000),
+        Name::Inch => scale(Dimension::length(), 127, 5000),
+        Name::Ft => scale(Dimension::length(), 381, 1250),
+        Name::Foot => scale(Dimension::length(), 381, 1250),
+        Name::G => scale(Dimension::mass(), 1, 1000),
+        Name::Gram => scale(Dimension::mass(), 1, 1000),
+        Name::Kg => scale(Dimension::mass(), 1, 1),
+        Name::Kilogram => scale(Dimension::mass(), 1, 1),
+        Name::S => scale(Dimension::time(), 1, 1),
+        Name::Sec => scale(Dimension::time(), 1, 1),
+        Name::Second => scale(Dimension::time(), 1, 1),
+        Name::Min => scale(Dimension::time(), 60, 1),
+        Name::Minute => scale(Dimension::time(), 60, 1),
+        Name::H => scale(Dimension::time(), 3600, 1),
+        Name::Hr => scale(Dimension::time(), 3600, 1),
+        Name::Hour => scale(Dimension::time(), 3600, 1),
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// How a value is shown
+
+/// One named factor of a display: a unit of the table and the exponent it is raised to.
+///
+/// A factor is built without a check and read through [`Display`], which bounds the exponent
+/// wherever it computes a dimension or a scale, exactly as a display did when its factors were
+/// fields of its variants. So `cm^33` is a factor that [`Display::dims`] and [`Display::factor`]
+/// refuse with [`UnitError::ExponentOutOfRange`] rather than an exponent that wraps.
+#[derive(Copy, Clone, Drop)]
+pub struct Factor {
+    name: Name,
+    exponent: i32,
+}
+
+impl Factor {
+    /// The unit's name.
+    #[total]
+    pub fn name(self) -> Name {
+        self.name
+    }
+
+    /// The exponent that the factor is raised to, which may be negative.
+    #[total]
+    pub fn exponent(self) -> i32 {
+        self.exponent
+    }
+
+    /// The factor with the other sign: what a quotient does to the factors of its divisor.
+    #[total]
+    fn negated(self) -> Result<Factor, UnitError> {
+        let exponent = Display::checked(self.exponent)?;
+        Ok(Factor { name: self.name, exponent: -exponent })
+    }
+}
+
+/// The display unit of a quantity: the ordered named factors that the answer is written in.
+///
+/// It is a list of factors rather than a fixed shape, so that a target may name any product or
+/// quotient of the table's units, and its scale and dimension are a checked computation over that
+/// list:
+///
+/// * `None` is a plain number: no unit text, scale one.
+/// * `Base` is the SI base spelling of whatever dimension the value has, derived from the dimension
+///   vector when the text is built: `m / s`, `m^2`, `kg m / s^2`. Its scale is one.
+/// * `Named(factors)` is the ordered factors, each with its own exponent: `km/h` is
+///   `Named([Km 1, Hour -1])`, `cm cm` is two factors, `cm g min` is three, and the order they were
+///   written in is the order they are printed in.
+///
+/// The number of factors is bounded by the parser's source and token caps, not by a cap here: every
+/// factor of a target costs at least one token, so a product of all three dimensions is as ordinary
+/// as one of them. `Base` covers every dimension because the formatter writes it from the dimension
+/// vector itself.
+#[derive(Clone, Drop)]
+pub enum Display {
+    /// A plain number: no unit text.
+    None,
+    /// The SI base units of the value's own dimension.
+    Base,
+    /// The ordered named factors, each with its own exponent.
+    Named(Vec<Factor>),
+}
+
+impl Display {
+    /// An exponent within the bound, or the typed refusal.
+    ///
+    /// A display's exponents live in its factors, which hold `i32`s like any other, so the bound is
+    /// checked wherever one is used rather than assumed: a display that `pow`, `product` or
+    /// `quotient` built is inside the bound, and one that a caller handed in, or a target exponent
+    /// that the parser read, is checked here.
+    #[total]
+    fn checked(exponent: i32) -> Result<i32, UnitError>
+        ensures { (value : ℤ) → result ≡ Ok value → specs.exp_bounded value }
+    {
+        if exponent > DIM_LIMIT {
+            return Err(UnitError::ExponentOutOfRange);
+        }
+        if exponent < -DIM_LIMIT {
+            return Err(UnitError::ExponentOutOfRange);
+        }
+        Ok(exponent)
+    }
+
+    /// The exponent's sign and magnitude, for a `Num::pow`.
+    ///
+    /// `Num::pow` takes a `u32` magnitude, so this is where an `i32` exponent becomes one. The
+    /// exponent is already inside the bound, which is what makes the cast total.
+    #[total]
+    fn split(exponent: i32) -> Result<(bool, u32), UnitError>
+        requires { specs.exp_bounded exponent }
+    {
+        if exponent < 0 {
+            return Ok((true, -exponent as u32));
+        }
+        Ok((false, exponent as u32))
+    }
+
+    /// A display of one named factor: `cm`, and the atom that every target starts from.
+    #[total]
+    pub fn simple(name: Name, exponent: i32) -> Display {
+        let mut factors = Vec::new();
+        factors.push(Factor { name, exponent });
+        Display::Named(factors)
+    }
+
+    /// The factor of a display that holds exactly one, and `None` for every other display.
+    ///
+    /// The arithmetic asks this before it keeps a name across a product or a quotient: two displays
+    /// that are one name each compose to one name, and anything longer is written in base units.
+    #[total]
+    pub fn only(&self) -> Option<Factor> {
+        match self {
+            Display::Named(factors) => {
+                if factors.len() != 1 {
+                    return None;
+                }
+                for factor in factors.as_slice() {
+                    return Some(*factor);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// The dimension of a list of factors: each unit's dimension raised to that factor's exponent,
+    /// multiplied in turn.
+    #[total]
+    fn dims_of(factors: &[Factor]) -> Result<Dimension, UnitError> {
+        let mut total = Dimension::scalar();
+        for factor in factors {
+            let exponent = Display::checked(factor.exponent())?;
+            let unit = unit_of(factor.name())?;
+            let power = unit.dims.pow(exponent)?;
+            total = total.mul(power)?;
+        }
+        Ok(total)
+    }
+
+    /// The scale of a list of factors: each unit's scale raised to that factor's exponent,
+    /// multiplied in turn.
+    ///
+    /// The product is computed through the prime factorization of the table's scales, not by
+    /// multiplying powered fractions. Every table scale is a fraction of the primes 2, 3, 5 and
+    /// 127 — `inch` is `127 / (2^3 * 5^4)`, `foot` is `(3 * 127) / (2 * 5^4)`, `min` is
+    /// `2^2 * 3 * 5` and `h` is `2^4 * 3^2 * 5^2` — so each factor contributes a signed exponent
+    /// per prime. Those exponents are summed with checked `i32` arithmetic, cancelled against each
+    /// other, and only then turned into one canonical numerator and one denominator, each formed
+    /// with checked multiplication and refused as soon as it would pass `LIMIT`.
+    ///
+    /// That cancellation is what makes `1 m^14 to (km*mm)^7` answer `1 km^7 mm^7`: the factors
+    /// contribute `7 * 3` and `7 * -3` to the exponent of two, and the same to five, so the scale
+    /// is one and no staged `1000^7` is ever formed. A scale that really is out of range, such as
+    /// the one `1e18 km` needs, still answers `OutOfRange`: no cancellation can bring a canonical
+    /// part back under the bound.
+    #[total]
+    fn factor_of(factors: &[Factor]) -> Result<Num, UnitError> {
+        if factors.len() > MAX_DISPLAY_FACTORS {
+            return Err(UnitError::ExponentOutOfRange);
+        }
+        let mut two = 0i32;
+        let mut three = 0i32;
+        let mut five = 0i32;
+        let mut one_hundred_twenty_seven = 0i32;
+        for factor in factors {
+            let exponent = Display::checked(factor.exponent())?;
+            let unit = unit_of(factor.name())?;
+            let (_, mag, den) = unit.factor.parts();
+            let (mag_two, mag_rest) = prime_count(mag, 2);
+            let (mag_three, mag_rest) = prime_count(mag_rest, 3);
+            let (mag_five, mag_rest) = prime_count(mag_rest, 5);
+            let (mag_one_hundred_twenty_seven, mag_rest) = prime_count(mag_rest, 127);
+            let (den_two, den_rest) = prime_count(den, 2);
+            let (den_three, den_rest) = prime_count(den_rest, 3);
+            let (den_five, den_rest) = prime_count(den_rest, 5);
+            let (den_one_hundred_twenty_seven, den_rest) = prime_count(den_rest, 127);
+            if mag_rest != 1 || den_rest != 1 {
+                // A scale outside the table is not a value this crate can name.
+                return Err(UnitError::Numeric(NumError::OutOfRange));
+            }
+            two = add_exponent(two, mul_exponent(sub_exponent(mag_two, den_two)?, exponent)?)?;
+            three = add_exponent(
+                three,
+                mul_exponent(sub_exponent(mag_three, den_three)?, exponent)?,
+            )?;
+            five = add_exponent(five, mul_exponent(sub_exponent(mag_five, den_five)?, exponent)?)?;
+            one_hundred_twenty_seven = add_exponent(
+                one_hundred_twenty_seven,
+                mul_exponent(
+                    sub_exponent(mag_one_hundred_twenty_seven, den_one_hundred_twenty_seven)?,
+                    exponent,
+                )?,
+            )?;
+        }
+        let mut numerator: u128 = 1;
+        let mut denominator: u128 = 1;
+        let (top, bottom) = apply_prime(numerator, denominator, 2, two)?;
+        numerator = top;
+        denominator = bottom;
+        let (top, bottom) = apply_prime(numerator, denominator, 3, three)?;
+        numerator = top;
+        denominator = bottom;
+        let (top, bottom) = apply_prime(numerator, denominator, 5, five)?;
+        numerator = top;
+        denominator = bottom;
+        let (top, bottom) = apply_prime(numerator, denominator, 127, one_hundred_twenty_seven)?;
+        numerator = top;
+        denominator = bottom;
+        match Num::from_parts(false, numerator, denominator) {
+            Ok(scale) => Ok(scale),
+            Err(error) => Err(UnitError::Numeric(error)),
+        }
+    }
+
+    /// The display's own dimension.
+    #[total]
+    pub fn dims(&self) -> Result<Dimension, UnitError> {
+        match self {
+            Display::None => Ok(Dimension::scalar()),
+            // `Base` is the spelling of any dimension, so it makes no claim of its own; a quantity's
+            // `make` treats it as fitting every dimension, and its scale is one.
+            Display::Base => Ok(Dimension::scalar()),
+            Display::Named(factors) => Display::dims_of(factors.as_slice()),
+        }
+    }
+
+    /// The display's scale, as an exact fraction of one SI base unit.
+    #[total]
+    pub fn factor(&self) -> Result<Num, UnitError> {
+        match self {
+            Display::None => one(),
+            Display::Base => one(),
+            Display::Named(factors) => Display::factor_of(factors.as_slice()),
+        }
+    }
+
+    /// Whether this display fits a value of dimension `dims`.
+    ///
+    /// `None` fits only a dimensionless value and `Base` fits every value, since it is written from
+    /// the dimension vector. A named display compares its own dimension with `dims`, so a conversion
+    /// from `m` to `cm^2` fails here and answers [`UnitError::IncompatibleUnits`].
+    #[total]
+    pub fn matches(&self, dims: Dimension) -> Result<bool, UnitError> {
+        match self {
+            Display::None => Ok(dims.is_scalar()),
+            Display::Base => Ok(true),
+            Display::Named(_) => {
+                let own = self.dims()?;
+                Ok(own.same(dims))
+            }
+        }
+    }
+
+    /// The product of two displays, as a conversion target is built from its factors.
+    ///
+    /// `None` is the identity. Two named displays are the left factors followed by the right ones, in
+    /// that order, so `cm * cm` is two factors and is shown as `cm cm` — which is what the Rust fend
+    /// prints for `1 m^2 to cm*cm` — while `cm^2` is one factor with exponent two and is shown as
+    /// `cm^2`. No factor is merged and none is dropped: the list is what the target wrote. The
+    /// evaluator composes a converted value's display the same way, which is what makes
+    /// `(1 m to cm) * (1 m to cm)` answer `10000 cm cm`.
+    #[total]
+    pub fn product(self, other: Display) -> Result<Display, UnitError> {
+        match self {
+            Display::None => Ok(other),
+            Display::Base => Ok(Display::Base),
+            Display::Named(mine) => match other {
+                Display::None => Ok(Display::Named(mine)),
+                Display::Base => Ok(Display::Base),
+                Display::Named(theirs) => {
+                    let mut factors = mine;
+                    for factor in theirs.as_slice() {
+                        factors.push(*factor);
+                    }
+                    Ok(Display::Named(factors))
+                }
+            },
+        }
+    }
+
+    /// The quotient of two displays: the divisor's factors change sign and join the dividend's.
+    ///
+    /// `km / h` is `Named([Km 1]).quotient(Named([Hour 1]))`, which is `Named([Km 1, Hour -1])`, and
+    /// an exponent that is already negative becomes positive, so `km / h^-2` is `Km 1, Hour 2`.
+    #[total]
+    pub fn quotient(self, other: Display) -> Result<Display, UnitError> {
+        match other {
+            Display::None => Ok(self),
+            Display::Base => Ok(Display::Base),
+            Display::Named(theirs) => match self {
+                Display::None => {
+                    let mut factors = Vec::new();
+                    for factor in theirs.as_slice() {
+                        factors.push(factor.negated()?);
+                    }
+                    Ok(Display::Named(factors))
+                }
+                Display::Base => Ok(Display::Base),
+                Display::Named(mine) => {
+                    let mut factors = mine;
+                    for factor in theirs.as_slice() {
+                        factors.push(factor.negated()?);
+                    }
+                    Ok(Display::Named(factors))
+                }
+            },
+        }
+    }
+
+    /// A display raised to a bounded exponent: `cm^2` from `cm` and two, `s^-1` from `s` and minus
+    /// one, and every factor of a longer display scaled the same way.
+    #[total]
+    pub fn pow(self, exponent: i32) -> Result<Display, UnitError>
+        requires { specs.exp_bounded exponent }
+    {
+        match self {
+            Display::None => Ok(Display::None),
+            Display::Base => Ok(Display::Base),
+            Display::Named(factors) => {
+                let mut scaled = Vec::new();
+                for factor in factors.as_slice() {
+                    let one = Display::checked(factor.exponent())?;
+                    let power = Dimension::stretch(one, exponent)?;
+                    scaled.push(Factor { name: factor.name(), exponent: power });
+                }
+                Ok(Display::Named(scaled))
+            }
+        }
+    }
+}
+
+/// The value one, as a scale with no units.
+#[total]
+fn one() -> Result<Num, UnitError> {
+    match Num::from_int(1) {
+        Ok(value) => Ok(value),
+        Err(error) => Err(UnitError::Numeric(error)),
+    }
+}
+
+/// `left + right`, with the numeric core's error carried as a unit error.
+#[total]
+fn add_num(left: Num, right: Num) -> Result<Num, UnitError> {
+    match left.add(right) {
+        Ok(value) => Ok(value),
+        Err(error) => Err(UnitError::Numeric(error)),
+    }
+}
+
+/// `left - right`, with the numeric core's error carried as a unit error.
+#[total]
+fn sub_num(left: Num, right: Num) -> Result<Num, UnitError> {
+    match left.sub(right) {
+        Ok(value) => Ok(value),
+        Err(error) => Err(UnitError::Numeric(error)),
+    }
+}
+
+/// `left * right`, with the numeric core's error carried as a unit error.
+#[total]
+fn mul_num(left: Num, right: Num) -> Result<Num, UnitError> {
+    match left.mul(right) {
+        Ok(value) => Ok(value),
+        Err(error) => Err(UnitError::Numeric(error)),
+    }
+}
+
+/// `left / right`, with the numeric core's error carried as a unit error.
+#[total]
+fn div_num(left: Num, right: Num) -> Result<Num, UnitError>
+    ensures {
+        specs.is_zero right.mag ≡ true → result ≡ Err (types.Numeric types.ZeroDenominator)
+    }
+{
+    match left.div(right) {
+        Ok(value) => Ok(value),
+        Err(error) => Err(UnitError::Numeric(error)),
+    }
+}
+
+/// `base ^ exponent`, with the numeric core's error carried as a unit error.
+#[total]
+fn pow_num(base: Num, negative: bool, magnitude: u32) -> Result<Num, UnitError> {
+    match base.pow(negative, magnitude) {
+        Ok(value) => Ok(value),
+        Err(error) => Err(UnitError::Numeric(error)),
+    }
+}
+
+/// `left + right`, or the typed refusal when the sum leaves `i32`.
+#[total]
+fn add_exponent(left: i32, right: i32) -> Result<i32, UnitError> {
+    match left.checked_add(right) {
+        Some(value) => Ok(value),
+        None => Err(UnitError::ExponentOutOfRange),
+    }
+}
+
+/// `left - right`, or the typed refusal when the difference leaves `i32`.
+#[total]
+fn sub_exponent(left: i32, right: i32) -> Result<i32, UnitError> {
+    match left.checked_sub(right) {
+        Some(value) => Ok(value),
+        None => Err(UnitError::ExponentOutOfRange),
+    }
+}
+
+/// `left * right`, or the typed refusal when the product leaves `i32`.
+#[total]
+fn mul_exponent(left: i32, right: i32) -> Result<i32, UnitError> {
+    match left.checked_mul(right) {
+        Some(value) => Ok(value),
+        None => Err(UnitError::ExponentOutOfRange),
+    }
+}
+
+/// The exponent of `prime` in `value`, and what dividing it out leaves.
+///
+/// At most [`PRIME_STEPS`] divisions happen, which is enough for every canonical part: a part is at
+/// most `LIMIT < 2^64`, and dividing by the smallest prime at least halves it. A part with a prime
+/// outside the four that the table uses is answered with the rest it kept, so the caller can refuse
+/// it.
+#[total]
+fn prime_count(value: u128, prime: u128) -> (i32, u128) {
+    if prime == 0 {
+        return (0, value);
+    }
+    let mut rest = value;
+    let mut count = 0i32;
+    for _ in 0..PRIME_STEPS {
+        if rest % prime != 0 {
+            break;
+        }
+        rest /= prime;
+        count = match count.checked_add(1) {
+            Some(next) => next,
+            None => break,
+        };
+    }
+    (count, rest)
+}
+
+/// `base * prime ^ exponent`, refused when the product would pass `LIMIT`.
+///
+/// The exponent is at most [`PRIME_STEPS`]; a larger one is refused as out of range, because the part
+/// it asks for is above `LIMIT`.
+#[total]
+fn prime_power(base: u128, prime: u128, exponent: i32) -> Result<u128, UnitError> {
+    if prime == 0 || exponent < 0 {
+        return Err(UnitError::ExponentOutOfRange);
+    }
+    let mut value = base;
+    let mut left = exponent;
+    for _ in 0..PRIME_STEPS {
+        if left == 0 {
+            return Ok(value);
+        }
+        if value > LIMIT / prime {
+            return Err(UnitError::Numeric(NumError::OutOfRange));
+        }
+        value *= prime;
+        left = match left.checked_sub(1) {
+            Some(next) => next,
+            None => return Err(UnitError::ExponentOutOfRange),
+        };
+    }
+    if left == 0 {
+        Ok(value)
+    } else {
+        Err(UnitError::Numeric(NumError::OutOfRange))
+    }
+}
+
+/// Applies one prime exponent to a numerator and a denominator, a positive exponent to the first and
+/// a negative one to the second.
+#[total]
+fn apply_prime(
+    numerator: u128,
+    denominator: u128,
+    prime: u128,
+    exponent: i32,
+) -> Result<(u128, u128), UnitError> {
+    if exponent > 0 {
+        return match prime_power(numerator, prime, exponent) {
+            Ok(value) => Ok((value, denominator)),
+            Err(error) => Err(error),
+        };
+    }
+    if exponent < 0 {
+        let magnitude = match exponent.checked_neg() {
+            Some(value) => value,
+            None => return Err(UnitError::ExponentOutOfRange),
+        };
+        return match prime_power(denominator, prime, magnitude) {
+            Ok(value) => Ok((numerator, value)),
+            Err(error) => Err(error),
+        };
+    }
+    Ok((numerator, denominator))
+}
+
+// ------------------------------------------------------------------------------------------------
+// Quantities
+
+/// A value with a dimension and a display: the canonical SI magnitude, the dimension vector and the
+/// unit that the answer is shown in.
+///
+/// The magnitude is the physical value and the display is only how it is written, so a compatible
+/// conversion leaves `mag` and `dims` alone. [`Quantity::make`] is the only constructor, and it
+/// checks that the display fits the dimension, so a quantity that exists has a display that can be
+/// computed for it.
+///
+/// A quantity is dropped rather than copied, because its display owns its factors. Nothing about the
+/// value is owned: `mag` and `dims` are still the canonical, checked parts, and every contract about
+/// them is unchanged.
+#[derive(Clone, Drop)]
+pub struct Quantity {
+    mag: Num,
+    dims: Dimension,
+    display: Display,
+}
+
+impl Quantity {
+    /// A quantity from its three parts, refused when the display does not fit the dimension.
+    ///
+    /// This is the one constructor. Its `Ok` clauses say that the fields are the arguments, which is
+    /// what makes every operation's payload contract a `refl` away, and its refusal is the typed
+    /// [`UnitError::DimensionMismatch`]: a display whose own dimension is not the value's dimension
+    /// never reaches a formatter.
+    #[total]
+    pub fn make(mag: Num, dims: Dimension, display: Display) -> Result<Quantity, UnitError>
+        ensures { (value : Quantity) → result ≡ Ok value → value.mag ≡ mag }
+        ensures { (value : Quantity) → result ≡ Ok value → value.dims.length ≡ dims.length }
+        ensures { (value : Quantity) → result ≡ Ok value → value.dims.mass ≡ dims.mass }
+        ensures { (value : Quantity) → result ≡ Ok value → value.dims.time ≡ dims.time }
+        ensures { (value : Quantity) → result ≡ Ok value → value.display ≡ display }
+    {
+        match display.matches(dims) {
+            Ok(true) => Ok(Quantity { mag, dims, display }),
+            Ok(false) => Err(UnitError::DimensionMismatch),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// A plain number: no dimension and no unit text.
+    #[total]
+    pub fn scalar(value: Num) -> Result<Quantity, UnitError> {
+        Quantity::make(value, Dimension::scalar(), Display::None)
+    }
+
+    /// One of a unit: `1 m`, `1 ft` and the rest. The magnitude is the unit's own scale, in SI base
+    /// units.
+    #[total]
+    pub fn of_unit(name: Name) -> Result<Quantity, UnitError> {
+        let unit = unit_of(name)?;
+        Quantity::make(unit.factor, unit.dims, Display::simple(name, 1))
+    }
+
+    /// The value with the other sign, in the same dimension and display: `-2 m` is `2 m` negated.
+    #[total]
+    pub fn negate(self) -> Result<Quantity, UnitError> {
+        Quantity::make(self.mag.negate(), self.dims, self.display)
+    }
+
+    /// The canonical SI magnitude.
+    #[total]
+    pub fn magnitude(&self) -> Num {
+        self.mag
+    }
+
+    /// The dimension vector.
+    #[total]
+    pub fn dims(&self) -> Dimension {
+        self.dims
+    }
+
+    /// The display unit.
+    #[total]
+    pub fn display(&self) -> &Display {
+        &self.display
+    }
+
+    /// The magnitude written in the display unit: `mag` divided by the display's scale.
+    ///
+    /// `1 m` shown as `cm` is `1 / (1/100) = 100`. A division by zero cannot happen, since the
+    /// display's scale is one or a product of powers of table scales, and every table scale is
+    /// positive.
+    #[total]
+    pub fn display_value(&self) -> Result<Num, UnitError> {
+        let factor = self.display.factor()?;
+        div_num(self.mag, factor)
+    }
+
+    /// The sum of two quantities, in the left one's dimension and display.
+    ///
+    /// A zero right operand is the exception: `1 m + 0` and `1 s - 0 m` answer the left value, so a
+    /// plain zero can be added to a quantity. That is the only place where dimensions are not
+    /// compared, and it is the right operand only: `0 + 1 m` and `0 m - 1 s` are refused, because
+    /// there the right operand is the one with the dimension.
+    #[total]
+    pub fn add(self, other: Quantity) -> Result<Quantity, UnitError> {
+        if other.mag.is_zero() {
+            return Quantity::make(self.mag, self.dims, self.display);
+        }
+        if !self.dims.same(other.dims) {
+            return Err(UnitError::IncompatibleUnits);
+        }
+        let sum = add_num(self.mag, other.mag)?;
+        Quantity::make(sum, self.dims, self.display)
+    }
+
+    /// The difference of two quantities, with the same zero rule and the same dimension check as
+    /// [`Quantity::add`].
+    #[total]
+    pub fn sub(self, other: Quantity) -> Result<Quantity, UnitError> {
+        if other.mag.is_zero() {
+            return Quantity::make(self.mag, self.dims, self.display);
+        }
+        if !self.dims.same(other.dims) {
+            return Err(UnitError::IncompatibleUnits);
+        }
+        let difference = sub_num(self.mag, other.mag)?;
+        Quantity::make(difference, self.dims, self.display)
+    }
+
+    /// The product of two quantities: the magnitudes multiplied and the dimensions added.
+    ///
+    /// The display is the left one when the right factor is a plain number, the right one when the
+    /// left is, the merged name when both sides are the same single unit (`1 cm * 1 cm` is `cm^2`),
+    /// and otherwise the SI base spelling of the product's dimension.
+    /// [`mul_explicit`](Quantity::mul_explicit) is the same product with both displays written as
+    /// they are, which is what a display that a conversion named asks for.
+    #[total]
+    pub fn mul(self, other: Quantity) -> Result<Quantity, UnitError> {
+        let mag = mul_num(self.mag, other.mag)?;
+        let dims = self.dims.mul(other.dims)?;
+        if other.dims.is_scalar() {
+            return Quantity::make(mag, dims, self.display);
+        }
+        if self.dims.is_scalar() {
+            return Quantity::make(mag, dims, other.display);
+        }
+        match self.display.only() {
+            Some(first) => match other.display.only() {
+                Some(second) => {
+                    if first.name().same(second.name()) || self.dims.same(other.dims) {
+                        // One unit squared: `1 cm * 1 m` is `100 cm^2` and `1 m * 1 km` is
+                        // `1000 m^2`, which is what the Rust fend prints when both sides have a
+                        // single dimension and that dimension is the same.
+                        let one = Display::checked(first.exponent())?;
+                        let two = Display::checked(second.exponent())?;
+                        let exponent = Dimension::shift(one, two)?;
+                        let display = Display::simple(first.name(), exponent);
+                        return Quantity::make(mag, dims, display);
+                    }
+                    if first.exponent() == 1 && second.exponent() == 1 {
+                        // Two different names stay two names: `1 m * 1 s` is `1 m s`.
+                        let mut factors = Vec::new();
+                        factors.push(first);
+                        factors.push(second);
+                        return Quantity::make(mag, dims, Display::Named(factors));
+                    }
+                    Quantity::make(mag, dims, Display::Base)
+                }
+                None => Quantity::make(mag, dims, Display::Base),
+            },
+            None => Quantity::make(mag, dims, Display::Base),
+        }
+    }
+
+    /// The quotient of two quantities: the magnitudes divided and the dimensions subtracted.
+    ///
+    /// A dimensionless result is written as a plain number, which is what makes `1m/cm` answer `100`;
+    /// two different single units keep their names as two factors, the divisor's negated, which is
+    /// what makes `1 cm / 1 s` answer `1 cm / s`. [`div_explicit`](Quantity::div_explicit) is the
+    /// same quotient with both displays kept, which is what a display that a conversion named asks
+    /// for.
+    #[total]
+    pub fn div(self, other: Quantity) -> Result<Quantity, UnitError>
+        ensures {
+            specs.is_zero other.mag.mag ≡ true
+                → result ≡ Err (types.Numeric types.ZeroDenominator)
+        }
+    {
+        let mag = div_num(self.mag, other.mag)?;
+        let dims = self.dims.div(other.dims)?;
+        if other.dims.is_scalar() {
+            return Quantity::make(mag, dims, self.display);
+        }
+        if dims.is_scalar() {
+            return Quantity::make(mag, dims, Display::None);
+        }
+        match self.display.only() {
+            Some(first) => match other.display.only() {
+                Some(second) => {
+                    if first.name().same(second.name()) {
+                        return Quantity::make(mag, dims, Display::Base);
+                    }
+                    let inverse = second.negated()?;
+                    let mut factors = Vec::new();
+                    factors.push(first);
+                    factors.push(inverse);
+                    Quantity::make(mag, dims, Display::Named(factors))
+                }
+                None => Quantity::make(mag, dims, Display::Base),
+            },
+            None => Quantity::make(mag, dims, Display::Base),
+        }
+    }
+
+    /// The product of two quantities, with both displays written as they are.
+    ///
+    /// This is [`Quantity::mul`] with one difference: the displays are composed by
+    /// [`Display::product`] rather than merged into one squared name or replaced by the base
+    /// spelling. The magnitude and the dimension are [`Quantity::mul`]'s own, so only the text
+    /// changes, and the pair is checked by [`Quantity::make`] like any other.
+    ///
+    /// It is what the evaluator asks for when the left operand's display was named by a conversion:
+    /// `(1 m to cm) * (1 m to cm)` is `10000 cm cm`, not `10000 cm^2`. A `Base` display is the
+    /// exception, because it has no factor list to compose; there the product is the one
+    /// [`Quantity::mul`] answers, and `README.md` records that divergence from the oracle.
+    #[total]
+    pub fn mul_explicit(self, other: Quantity) -> Result<Quantity, UnitError> {
+        let product = self.clone().mul(other.clone())?;
+        let composed = self.display.clone().product(other.display.clone())?;
+        match composed {
+            Display::Base => Ok(product),
+            Display::None => Quantity::make(product.magnitude(), product.dims(), Display::None),
+            Display::Named(factors) => {
+                Quantity::make(product.magnitude(), product.dims(), Display::Named(factors))
+            }
+        }
+    }
+
+    /// The quotient of two quantities, with both displays written as they are.
+    ///
+    /// [`Quantity::div`] merges one name with itself into the base spelling and drops both names
+    /// when the dimensions cancel; this keeps them, so `(1 m to cm) / (1 m to mm)` is `0.1 cm / mm`
+    /// and `(1 m to cm) / (1 m)` is `100 cm / m`. The value is [`Quantity::div`]'s own, and the
+    /// `Base` fallback is [`mul_explicit`](Quantity::mul_explicit)'s.
+    #[total]
+    pub fn div_explicit(self, other: Quantity) -> Result<Quantity, UnitError> {
+        let quotient = self.clone().div(other.clone())?;
+        let composed = self.display.clone().quotient(other.display.clone())?;
+        match composed {
+            Display::Base => Ok(quotient),
+            Display::None => Quantity::make(quotient.magnitude(), quotient.dims(), Display::None),
+            Display::Named(factors) => {
+                Quantity::make(quotient.magnitude(), quotient.dims(), Display::Named(factors))
+            }
+        }
+    }
+
+    /// A quantity raised to an integer exponent: the magnitude and the display exponent raised, and
+    /// the dimension's exponents scaled.
+    #[total]
+    pub fn pow(self, negative: bool, magnitude: u32) -> Result<Quantity, UnitError> {
+        let mag = pow_num(self.mag, negative, magnitude)?;
+        if magnitude > 32 {
+            return Err(UnitError::ExponentOutOfRange);
+        }
+        let exponent = if negative { -(magnitude as i32) } else { magnitude as i32 };
+        let dims = self.dims.pow(exponent)?;
+        let display = self.display.pow(exponent)?;
+        Quantity::make(mag, dims, display)
+    }
+
+    /// The same value shown in another unit, which must have the value's dimension.
+    ///
+    /// The magnitude and the dimension are the value's own and are not touched: only the display
+    /// changes, so the answer is the same physical quantity written differently. Nothing here is
+    /// conditional on the value being zero, so `0 m in cm` is checked exactly like `1 m in cm`, and
+    /// `0 in m` is refused where `0 for 1` would not be.
+    #[total]
+    pub fn convert(self, target: Display) -> Result<Quantity, UnitError>
+        ensures { (value : Quantity) → result ≡ Ok value → value.mag ≡ self.mag }
+        ensures {
+            (value : Quantity) → result ≡ Ok value
+                → specs.same_dim value.dims.length value.dims.mass value.dims.time
+                    self.dims.length self.dims.mass self.dims.time
+        }
+        ensures { (value : Quantity) → result ≡ Ok value → value.display ≡ target }
+    {
+        match target.matches(self.dims) {
+            Ok(true) => Quantity::make(self.mag, self.dims, target),
+            Ok(false) => Err(UnitError::IncompatibleUnits),
+            Err(error) => Err(error),
+        }
+    }
+}

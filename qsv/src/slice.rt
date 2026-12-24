@@ -1,0 +1,200 @@
+#![dialect(Rust)]
+
+//! The bounded slice: which data records a run keeps, as a half-open range of their indices.
+//!
+//! # The range
+//!
+//! A slice names the data records whose zero-based index stands in `[start, end)`, where a data
+//! record is one that is not the header. The header is written whatever the range is, so a range
+//! that keeps nothing still writes the header of an input that has one.
+//!
+//! - `--start` is the first index, and zero when it is absent.
+//! - `--end` is the index the range stops before, and the end of the input when it is absent.
+//! - `--len` is the range's length, and the range then stops at `start + len`.
+//! - `--index` names one index, which is the singleton range `[index, index + 1)`.
+//! - `--invert` keeps the records the range does not name.
+//!
+//! A range that reaches past the last record is clipped: `--start 5` on three records writes the
+//! header and no data record, and `--end 100` writes every record. `--len 0` keeps nothing.
+//!
+//! # What is refused
+//!
+//! These are semantic failures of the run rather than misuses of the command line, so each is a
+//! runtime failure with status 1 and a sentence of its own:
+//!
+//! - a range whose start is past its end, as in `--start 3 --end 1`;
+//! - `--end` together with `--len`, since one range cannot have two ends -- which is the oracle's
+//!   own refusal, in the same words;
+//! - `--index` together with any explicit `--start`, `--end` or `--len`, even `--start 0`, since the
+//!   singleton range and the range those options spell can disagree;
+//! - a start plus a length that leaves the number type, which [`crate::caps::stop_of`] answers
+//!   rather than wrapping. The command line holds every number option below `2^63`, as the oracle
+//!   does, so no pair of written options can reach this: it is checked anyway, and the native tests
+//!   reach it through [`Slice::set_start`].
+//!
+//! A number the command line cannot read at all -- `--start x`, `--start -1`, `--start 2^63` -- is a
+//! misuse of the command line instead, with status 2. `README.md` records that split, and the native
+//! tests and `tests/differential.py` pin both halves of it.
+//!
+//! # Membership
+//!
+//! [`crate::caps::member`] is the whole test: the record is inside a half-open range, or outside it
+//! when the slice is inverted. The slice's own [`Slice::contains`] asks it, so the test the binary
+//! runs is the arithmetic `specs.Selection` states.
+
+use crate::caps;
+use crate::decimal;
+use std::vec::Vec;
+
+/// The end of the input, as a slice endpoint: the largest `usize`, which no record index reaches.
+///
+/// A range without `--end` and without `--len` stops here, so every record is below its end and
+/// [`caps::member`] answers the same test as a range of the whole input.
+pub const END_OF_INPUT: usize = 18446744073709551615;
+
+/// A slice of an input's data records.
+pub struct Slice {
+    /// The first index the range names.
+    start: usize,
+    /// The index the range stops before, or `None` for the end of the input.
+    end: Option<usize>,
+    /// The range's length, or `None` when no length was given.
+    len: Option<usize>,
+    /// One index, which replaces the range when it is given.
+    index: Option<usize>,
+    /// Whether the records the range does not name are kept instead.
+    invert: bool,
+    /// Whether `--start` was written, even as zero.
+    started: bool,
+}
+
+/// Why a slice was refused.
+pub enum SliceError {
+    /// The range starts past where it ends.
+    Inverted {
+        /// The first index the range names.
+        start: usize,
+        /// The index it stops before.
+        end: usize,
+    },
+    /// `--end` was written together with `--len`.
+    EndAndLength,
+    /// `--index` was written together with `--start`, `--end` or `--len`.
+    IndexConflict,
+    /// A start plus a length leaves the number type.
+    Overflow,
+}
+
+impl SliceError {
+    /// The stable sentence for this refusal, without its final newline.
+    pub fn message(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        match self {
+            SliceError::Inverted { start, end } => {
+                out.extend_from_slice(b"slice: the range starts at ");
+                decimal::push(&mut out, *start);
+                out.extend_from_slice(b" and ends before ");
+                decimal::push(&mut out, *end);
+            }
+            SliceError::EndAndLength => {
+                out.extend_from_slice(b"slice: --end and --len cannot be used at the same time");
+            }
+            SliceError::IndexConflict => {
+                out.extend_from_slice(b"slice: --index cannot be used with --start, --end or --len");
+            }
+            SliceError::Overflow => {
+                out.extend_from_slice(b"slice: the start plus the length leaves the number type");
+            }
+        }
+        out
+    }
+}
+
+impl Slice {
+    /// A slice of nothing but the header: start 0, no end, no length, no index.
+    pub fn new() -> Slice {
+        Slice { start: 0, end: None, len: None, index: None, invert: false, started: false }
+    }
+
+    /// Sets the first index, remembering that `--start` was written.
+    pub fn set_start(&mut self, start: usize) {
+        self.start = start;
+        self.started = true;
+    }
+
+    /// Sets the index the range stops before.
+    pub fn set_end(&mut self, end: usize) {
+        self.end = Some(end);
+    }
+
+    /// Sets the range's length.
+    pub fn set_len(&mut self, len: usize) {
+        self.len = Some(len);
+    }
+
+    /// Sets the one index named.
+    pub fn set_index(&mut self, index: usize) {
+        self.index = Some(index);
+    }
+
+    /// Sets whether the records outside the range are kept.
+    pub fn set_invert(&mut self, invert: bool) {
+        self.invert = invert;
+    }
+
+    /// Checks the slice against itself: its options must not fight, its range must be ordered, and
+    /// its start plus its length must stay inside the number type.
+    ///
+    /// This settles everything but the record count, so a run can refuse a slice it could never
+    /// carry out before it opens its input.
+    pub fn resolve(&self) -> Result<(), SliceError> {
+        if self.index.is_some() && (self.started || self.end.is_some() || self.len.is_some()) {
+            return Err(SliceError::IndexConflict);
+        }
+        if self.end.is_some() && self.len.is_some() {
+            return Err(SliceError::EndAndLength);
+        }
+        if let Some(end) = self.end {
+            if end < self.start {
+                return Err(SliceError::Inverted { start: self.start, end: end });
+            }
+            return Ok(());
+        }
+        if let Some(len) = self.len {
+            match caps::stop_of(self.start, len) {
+                Some(_stop) => {}
+                None => return Err(SliceError::Overflow),
+            }
+        }
+        Ok(())
+    }
+
+    /// The index the range stops before, with the end of the input as [`END_OF_INPUT`].
+    ///
+    /// A start plus a length that leaves the number type cannot reach here, since [`Slice::resolve`]
+    /// refuses it first; the end of the input is the answer then, which admits every record instead
+    /// of wrapping.
+    pub fn stop(&self) -> usize {
+        match self.end {
+            Some(end) => end,
+            None => match self.len {
+                Some(len) => match caps::stop_of(self.start, len) {
+                    Some(stop) => stop,
+                    None => END_OF_INPUT,
+                },
+                None => END_OF_INPUT,
+            },
+        }
+    }
+
+    /// Whether the data record at `record` is kept.
+    pub fn contains(&self, record: usize) -> bool {
+        match self.index {
+            Some(index) => {
+                let inside = index == record;
+                if self.invert { !inside } else { inside }
+            }
+            None => caps::member(self.start, self.stop(), record, self.invert),
+        }
+    }
+}

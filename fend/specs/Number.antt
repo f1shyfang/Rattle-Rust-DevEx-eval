@@ -1,0 +1,43 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌≤◌
+from native.Bool use eqb, leb
+from native.Gcd use Coprime, gcd
+from std.Bool use Bool
+
+-- ## What a number's parts promise
+
+-- The largest magnitude or denominator that a canonical number holds: 10^18. Two parts are
+-- multiplied in `add`, `sub`, `mul` and `div`, so the widest intermediate is `10^36`, and `add`
+-- reaches `2 * 10^36`; a `u128` holds about `3.4 * 10^38`.
+abbrev pub LIMIT : ℕ
+LIMIT = 1000000000000000000
+
+-- Whether a magnitude is within the canonical bound.
+abbrev pub fits : ℕ → Bool
+fits x = leb x LIMIT
+
+-- A magnitude or a denominator within the canonical bound. This is the part of a number's invariant
+-- that keeps every product and sum of two parts inside a `u128`.
+abbrev pub bounded : ℕ → Type 0
+bounded x = x ≤ LIMIT
+
+-- A denominator that is at least one, and so is never a divisor of zero.
+abbrev pub positive : ℕ → Type 0
+positive d = 1 ≤ d
+
+-- Whether a magnitude is zero, which is how `is_zero` sees its own value.
+abbrev pub is_zero : ℕ → Bool
+is_zero x = eqb x zero
+
+-- The largest exponent magnitude that `pow` takes. Above it, a value that fits would need parts
+-- raised beyond the bound at the steps in between, so `pow` answers an error rather than one.
+abbrev pub pow_limit : ℕ
+pow_limit = 32
+
+-- The greatest common divisor of two magnitudes. `gcd` in `number.rt` answers this, which is what
+-- says that `from_parts` divides its parts by their own gcd and no other number.
+abbrev pub gcd_of : ℕ → ℕ → ℕ
+gcd_of a b = gcd a b
+
+-- Two magnitudes with no common divisor above one: the parts of a value in lowest terms.
+abbrev pub coprime : ℕ → ℕ → Type 0
+coprime a b = Coprime a b

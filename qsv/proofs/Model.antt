@@ -1,0 +1,141 @@
+-- The model's own lemmas.
+--
+-- Nothing in the binary calls them. They state the properties the model of `specs/` is built to
+-- have, and the build checks every one of them: the codec reads back what the writer wrote, a field
+-- written in pieces is the pieces concatenated, a chunk of bytes read in two is the two chunks in
+-- order with a replay that resolves in two steps, a walked span of columns stays inside the record,
+-- and a half-open range names its start and not its end.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.qsv.specs.Csv use
+    act, doubled, end_state, escaped, is_quote, pending_cr, read_from, replay, replays, settle,
+    settle_act, start, step, trace, unescaped
+from Rattle.qsv.specs.Selection use half_open, member, span_within
+from native.Bool use eqb, eqb-eq-true_iff, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, append-nil, append_assoc, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- The partition fold: a field written in pieces is the pieces concatenated
+
+pub escaped_app : (xs ys : List ℕ) → escaped (xs ++ ys) ≡ escaped xs ++ escaped ys
+unfolding escaped ◌++◌
+escaped_app [] ys = refl
+escaped_app (byte ∷ rest) ys =
+    ap (λ it. doubled byte ++ it) (escaped_app rest ys)
+    ∙ sym (append_assoc (doubled byte) (escaped rest) (escaped ys))
+
+-- ---- The codec reads back what it wrote
+
+-- One field byte, decided: the bytes written for it -- one quote doubled into two, or the byte
+-- itself -- read back as that byte. The test is the byte's own `is_quote`, passed in so that the
+-- two cases can be taken.
+covered : (byte : ℕ) (tail : List ℕ) (test : Bool) → test ≡ is_quote byte
+    → read_from false (cond test [ 0x22, 0x22 ] [ byte ] ++ tail)
+        ≡ byte ∷ read_from false tail
+unfolding read_from ◌++◌
+covered byte tail true same = rw (sym ((eqb-eq-true_iff byte 0x22).0 (sym same)))
+covered byte tail false same = rw (sym same)
+
+-- Reading the bytes written for a field, followed by anything, reads the field and then that.
+--
+-- The state `read_from` keeps is `false` on both sides of every field byte's own bytes: a quote's
+-- pair is written whole by `covered`, and any other byte's piece is one byte. That is why a suffix
+-- can be appended without changing what comes before it.
+pub escaped_read : (xs tail : List ℕ)
+    → read_from false (escaped xs ++ tail) ≡ xs ++ read_from false tail
+unfolding escaped ◌++◌
+escaped_read [] tail = refl
+escaped_read (byte ∷ rest) tail =
+    ap (λ it. read_from false it) (append_assoc (doubled byte) (escaped rest) tail)
+    ∙ covered byte (escaped rest ++ tail) (is_quote byte) refl
+    ∙ ap (λ it. byte ∷ it) (escaped_read rest tail)
+
+-- The codec's round trip: a field's bytes inside the quotes read back as the field, whether the
+-- field holds a quote, a separator, a line end, a NUL or nothing at all.
+pub escaped_round_trip : (xs : List ℕ) → unescaped (escaped xs) ≡ xs
+escaped_round_trip xs =
+    sym (ap (λ it. read_from false it) (append-nil (escaped xs)))
+    ∙ (escaped_read xs [] ∙ append-nil xs)
+
+-- ---- The decoder's partition fold: a chunk read in two is the two chunks in order
+--
+-- The reader takes the input a chunk at a time, so a record may straddle two reads. The model's
+-- per-byte transition `specs.settle` resolves a replay at once, and `end_state` and `trace` fold it
+-- over a chunk. These lemmas say that the fold over `xs ++ ys` is the fold over `xs` and then the
+-- fold over `ys`: the partition property, stated on the model's own transition.
+--
+-- That transition is the runtime's: `caps.decoder_state` and `caps.decoder_action` each state
+-- `result ≡ specs.step ...` and `result ≡ specs.act ...`, so the state machine the binary runs is
+-- the one `settle` resolves. The two folds are not the runtime's: nothing in the binary iterates
+-- `end_state` or `trace`, so nothing below is a claim that the transport carries records over a read
+-- boundary. The differential suite tests that separately, and `README.md` says which is which.
+
+pub end_state_app : (state delimiter : ℕ) (xs ys : List ℕ)
+    → end_state state delimiter (xs ++ ys)
+        ≡ end_state (end_state state delimiter xs) delimiter ys
+unfolding end_state ◌++◌
+end_state_app state delimiter [] ys = refl
+end_state_app state delimiter (byte ∷ rest) ys =
+    end_state_app (settle state byte delimiter) delimiter rest ys
+
+pub trace_app : (state delimiter : ℕ) (xs ys : List ℕ)
+    → trace state delimiter (xs ++ ys)
+        ≡ trace state delimiter xs ++ trace (end_state state delimiter xs) delimiter ys
+unfolding trace end_state ◌++◌
+trace_app state delimiter [] ys = refl
+trace_app state delimiter (byte ∷ rest) ys =
+    ap (λ it. settle_act state byte delimiter ∷ it)
+       (trace_app (settle state byte delimiter) delimiter rest ys)
+
+-- ---- The replay's progress: it lands on START, and START never replays
+--
+-- The reader's own loop reads a replayed byte again from the state it just reached. That loop ends
+-- because the only state that replays is the pending CR, whose next state is the start of a record,
+-- and no byte at the start of a record replays. `settle` takes both steps at once, so these facts
+-- are what makes taking two steps enough -- and a third is never needed.
+
+pub replay_state : (state byte delimiter : ℕ) → replays state byte delimiter ≡ true
+    → state ≡ pending_cr
+replay_state state byte delimiter replayed = grind_qf
+
+pub replay_step : (byte delimiter : ℕ) → step pending_cr byte delimiter ≡ start
+unfolding step
+replay_step byte delimiter = refl
+
+pub replay_start : (byte delimiter : ℕ) → replays start byte delimiter ≡ false
+replay_start byte delimiter = grind_qf
+
+-- Both the state and the action that stand after a replayed byte are the ones it takes at the start
+-- of a record, so a replay resolves in two steps whatever the byte was.
+pub settle_replayed : (state byte delimiter : ℕ) → replays state byte delimiter ≡ true
+    → settle state byte delimiter ≡ settle start byte delimiter
+        × settle_act state byte delimiter ≡ settle_act start byte delimiter
+settle_replayed state byte delimiter replayed = grind_qf
+
+-- ---- A span of columns, and the slice's half-open range
+
+-- The two walks of an inclusive span meet: the entry `taken` steps up from the bottom is the entry
+-- that many steps down from the top. This is the arithmetic a reversed range and a natural range
+-- share.
+pub span_meet : (low high taken : ℕ) → low ≤ high → taken ≤ high - low
+    → low + taken ≡ high - (high - low - taken)
+span_meet low high taken below inside = omega
+
+-- A walked span is a span of the record: `low` through `low + taken` stays inside `high`, which is
+-- what `caps::span_within` asks of a record's field.
+pub span_walk_within : (low high taken : ℕ) → low ≤ high → taken ≤ high - low
+    → span_within low (low + taken) high ≡ true
+span_walk_within low high taken below inside = grind_qf
+
+-- A half-open range names its start and not its end, which is the whole of its membership.
+pub member_start : (low end : ℕ) → low < end → member low end low false ≡ true
+member_start low end inside = grind_qf
+
+pub member_end : (low end : ℕ) → member low end end false ≡ false
+member_end low end = grind_qf
+
+-- The inverted range is the range's complement.
+pub member_inverted : (low end index : ℕ)
+    → member low end index true ≡ not (half_open low end index)
+member_inverted low end index = refl

@@ -1,0 +1,83 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
+from Rattle.core.crate.impls.Scalars use cmp-scalars-impl-PartialEq-for-u8-eq
+from Rattle.core.specs.Sequences.Search use starts_with
+from native.Bool use eqb, ltb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌
+
+pub mod Regex
+
+-- ## What a match is
+
+-- Whether `find` occurs at the start of `src`, which is what `&[u8]::starts_with` asks. The
+-- comparison is the one that method uses: `starts_with`'s instance argument is the `u8` `PartialEq`
+-- implementation, not a call to `eqb`. An empty `find` occurs everywhere, and the oracle does that
+-- too: a replacement goes before each byte and after the last one.
+abbrev pub matches_at : (find src : List ℕ) → Bool
+matches_at find src = starts_with (cmp-scalars-impl-PartialEq-for-u8-eq {0}) src find
+
+abbrev pub is_empty : List ℕ → Bool
+is_empty find = eqb (length find) 0
+
+-- Whether another replacement is allowed. A `limit` of 0 means no limit, and then the count of
+-- replacements so far decides nothing. `replace_into` saturates that count as it goes, which is the
+-- same scan: no source holds enough matches to reach the top of `usize`.
+abbrev pub allowed : (limit made : ℕ) → Bool
+allowed limit made = cond (eqb limit 0) true (ltb made limit)
+
+-- ## What the scan produces
+--
+-- `walk` is the whole scanner: its arguments come first and its fuel last, because a step recurses
+-- on the fuel, which is what ends the definition and bounds the scan.
+--
+-- `skip` says that the previous step replaced an empty match, so this step copies one byte rather
+-- than matching again in the same place. Without it an empty `find` would never move on, and with
+-- it every step but the last copies a byte, so the scan always ends.
+--
+-- When no replacement is allowed, a step copies the whole rest of the source and the scan is over.
+
+abbrev pub walk : (find repl : List ℕ) (limit made : ℕ) (skip : Bool) (src : List ℕ) → ℕ → List ℕ
+walk _ _ _ _ _ src zero = src
+walk find repl limit made skip src (suc fuel) =
+    cond (allowed limit made)
+      (cond (cond skip false (matches_at find src))
+        (cond (is_empty find) (repl ++ walk find repl limit (suc made) true src fuel)
+          (repl ++ walk find repl limit (suc made) false (drop (length find) src) fuel))
+        (cond (is_empty src) [] (take 1 src ++ walk find repl limit made false (drop 1 src) fuel)))
+      src
+
+-- ## The measure of one state of the scan
+--
+-- The measure counts what a step can still cost: two per byte of source left, one less when the
+-- last step replaced an empty match and this one therefore copies a byte. A step that replaces an
+-- empty match takes no byte and still takes the measure down, because it sets `skip`; the step
+-- after it copies a byte and clears `skip`, and takes it down again. So the measure is a bound on
+-- the number of steps that are left, and that is what the loop's decrease is.
+
+abbrev pub steps : (skip : Bool) (src : List ℕ) → ℕ
+steps skip src = 2 * length src + cond skip 0 1
+
+-- Enough fuel for any source, with one to spare: `fuel` is the measure of a state that has not
+-- skipped yet, plus one. No specification of the scan therefore needs a hypothesis about its own
+-- fuel, and no contract mentions one.
+abbrev pub fuel : List ℕ → ℕ
+fuel src = steps false src + 1
+
+-- What `replace_into` appends: the first `limit` matches of `find` in `src` replaced, left to right
+-- and non-overlapping, and then the rest of `src` as it was. An empty `find` matches at every byte
+-- boundary, including the end of the source.
+abbrev pub replaced : (find repl : List ℕ) (limit : ℕ) (src : List ℕ) → List ℕ
+replaced find repl limit src = walk find repl limit 0 false src (fuel src)
+
+-- ## What a scan that is part done still owes
+--
+-- `resume` is what the rest of the source still becomes, from the state the loop is in. It is the
+-- scan of `rest` with fuel for `rest` alone, so it never has to be told that the fuel this call
+-- would have had is enough: the loop's invariant can mention it without a side condition.
+--
+-- `rest` is always a suffix of the original source, so a scan of it ends where a scan of the whole
+-- source would.
+
+abbrev pub resume : (find repl : List ℕ) (limit made : ℕ) (skip : Bool) (rest : List ℕ) → List ℕ
+resume find repl limit made skip rest = walk find repl limit made skip rest (fuel rest)

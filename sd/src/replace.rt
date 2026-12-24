@@ -1,0 +1,78 @@
+#![dialect(Rattle)]
+
+//! The matcher, over raw bytes.
+//!
+//! `replace_into` appends what `source` becomes when each non-overlapping occurrence of `find`, left
+//! to right, is replaced by `replacement`. It stops after `limit` replacements, and a `limit` of 0
+//! means no limit. Bytes that no match covers are copied unchanged, so nothing is translated or
+//! dropped, and a replacement is bytes, not text.
+//!
+//! An empty `find` occurs at every byte boundary, which is what the oracle does: the replacement
+//! goes before each byte and after the last one. So that the scan still ends, a step that replaces
+//! an empty match copies a byte before it matches again.
+
+/// Whether another replacement is allowed: a `limit` of 0 means no limit.
+#[total]
+fn allowed(limit: usize, made: usize) -> bool
+    ensures { result ≡ specs.allowed limit made }
+{
+    limit == 0 || made < limit
+}
+
+/// Whether this `find` can match without taking a byte. It then needs one step to move on.
+#[total]
+fn empty(find: &[u8]) -> bool
+    ensures { result ≡ specs.is_empty find.now }
+{
+    find.len() == 0
+}
+
+/// Appends the replaced form of `source` to `out`, and leaves what `out` already held in front.
+#[total]
+pub fn replace_into(find: &[u8], replacement: &[u8], limit: usize, source: &[u8], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.replaced find.now replacement.now limit source.now }
+{
+    // The bytes that no step has taken yet. It is always a suffix of `source`.
+    let mut rest = source;
+    let mut made = 0;
+    // Set after an empty match, which takes no byte, so the next step copies one.
+    let mut skip = false;
+    'scan: loop {
+        if !allowed(limit, made) {
+            // No more replacements: the rest of the source is copied as it stands.
+            out.extend_from_slice(rest);
+            return;
+        }
+        if !skip && rest.starts_with(find) {
+            out.extend_from_slice(replacement);
+            // A checked add, so this step is the specification's `suc made` -- and it leaves an
+            // obligation that the count does not overflow. The loop's invariant bounds it: replacing
+            // a non-empty `find` takes that many bytes, and replacing an empty one is followed by a
+            // step that copies a byte, so `made` stays within the source's length plus one.
+            made += 1;
+            if empty(find) {
+                skip = true;
+            } else {
+                // `starts_with` says that `find` is no longer than `rest`, so this split has a tail.
+                let Some((_, tail)) = rest.split_at_checked(find.len()) else { return; };
+                rest = tail;
+            }
+            continue;
+        }
+        // No match here: copy one byte, and match again at the next one.
+        skip = false;
+        let Some((first, tail)) = rest.split_first() else { return; };
+        out.push(*first);
+        rest = tail;
+    }
+}
+
+/// The replaced bytes, as a new vector.
+#[total]
+pub fn replace_bytes(find: &[u8], replacement: &[u8], limit: usize, source: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.replaced find.now replacement.now limit source.now }
+{
+    let mut out = Vec::new();
+    replace_into(find, replacement, limit, source, &mut out);
+    out
+}

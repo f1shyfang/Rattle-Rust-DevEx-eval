@@ -1,0 +1,17 @@
+-- Every routine goal of this crate is closed by the default tactic, except the two arithmetic
+-- facts about a reversed and a natural span, which `omega` closes over ℕ.
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from RattleGenerated.Prelude use ThisTarget
+
+mod proofs ⦃this_target : ThisTarget⦄ where
+from Rattle.jql.crate.needs use bounds-span_down-returns-goal, bounds-span_up-returns-goal
+
+-- A reversed span steps down from its high end and stays inside it.
+pub bounds-span_down-returns {𝓁} : bounds-span_down-returns-goal {𝓁}
+bounds-span_down-returns known = omega
+
+-- A natural span steps up from its low end and stays inside it.
+pub bounds-span_up-returns {𝓁} : bounds-span_up-returns-goal {𝓁}
+bounds-span_up-returns known = omega

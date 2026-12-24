@@ -1,0 +1,864 @@
+#![dialect(Rust)]
+
+//! The POSIX ustar format: one deterministic writer, and one reader that checks every byte it reads.
+//!
+//! # What it writes
+//!
+//! [`append_header`] writes one 512-byte header for a regular file or a directory, and
+//! [`append_payload`] writes a payload and the zeros that pad it to a block. [`append_end`] writes
+//! the two zero blocks that end an archive. Every field is fixed, so two runs over the same
+//! manifest write the same bytes:
+//!
+//! | Field | What this writer puts there |
+//! |---|---|
+//! | `name`, `prefix` | the path, split at the longest `/` that leaves a name of 100 bytes or less |
+//! | `mode` | `0644` for a file, `0755` for a directory |
+//! | `uid`, `gid` | `0` |
+//! | `size` | the payload's length; `0` for a directory |
+//! | `mtime` | `0` |
+//! | `chksum` | the unsigned sum of the block, with this field read as spaces, as six octal digits, a zero and a space |
+//! | `typeflag` | `'0'` for a file, `'5'` for a directory |
+//! | `linkname` | empty |
+//! | `magic`, `version` | `ustar`, `00` |
+//! | `uname`, `gname` | empty |
+//! | `devmajor`, `devminor` | empty: a regular file and a directory carry no device number |
+//!
+//! # What it reads
+//!
+//! [`parse`] reads a whole archive into an ordered list of entries, and refuses everything that the
+//! subset does not carry: a header whose magic is neither ustar's nor GNU's, a field that is not
+//! octal, one in base-256, a checksum that does not match, a link, an extension record, a sparse
+//! file, a device, a directory with a payload, a header that claims more payload than the archive
+//! holds, a nonzero byte in the zeros that pad a payload, an archive that stops before its two zero
+//! blocks, and any byte after them that is not in a complete zero block. A field that ordinary
+//! writers leave absent is accepted as zero: `mode`, `uid`, `gid` and `mtime` may be all NUL, and so
+//! may `devmajor` and `devminor`; `size` and the checksum may not. `uname` and `gname` may hold a
+//! user and a group name, and must be zero-padded after it. A ustar header's `prefix` is joined to
+//! its `name`, and its last twelve bytes must be padding; a GNU header's layout differs by two bytes
+//! there, so it has no prefix and its name stands alone, and its legacy area must hold no sparse
+//! slot, no nonzero `offset`, no `isextended` marker and no `realsize`, which mark a member this
+//! subset does not carry.
+//!
+//! # The path policy
+//!
+//! [`check_path`] is the one canonical policy, and both directions call it. A path is relative: it
+//! has no leading `/`, no empty component, no `.` or `..`, no ASCII control byte, no backslash and
+//! no colon, it is UTF-8, each component is at most [`MAX_COMPONENT_BYTES`] bytes, and it has at
+//! most `limits.components` of them. A directory's header name ends in `/`; a file's does not, and
+//! a canonical path never does, so the one place that adds or removes it is this module. The one
+//! exception is a directory whose name fills the 100-byte name field: its slash cannot follow, the
+//! type flag already says what it is, and a reader takes either spelling.
+
+use crate::errors::{Data, Failure};
+use crate::limits::{Limits, MAX_COMPONENT_BYTES};
+use std::string::String;
+use std::vec::Vec;
+
+ghost { use Rattle.ouch.specs.Tar as layout };
+
+/// The size of one header, payload block or end block.
+pub const BLOCK: usize = 512;
+
+/// A regular file.
+pub const KIND_FILE: u8 = 0;
+
+/// A directory.
+pub const KIND_DIRECTORY: u8 = 1;
+
+// The header's own layout, one constant for each field.
+const NAME_AT: usize = 0;
+const NAME_LEN: usize = 100;
+const MODE_AT: usize = 100;
+const MODE_LEN: usize = 8;
+const UID_AT: usize = 108;
+const UID_LEN: usize = 8;
+const GID_AT: usize = 116;
+const GID_LEN: usize = 8;
+const SIZE_AT: usize = 124;
+const SIZE_LEN: usize = 12;
+const MTIME_AT: usize = 136;
+const MTIME_LEN: usize = 12;
+const CHECKSUM_AT: usize = 148;
+const CHECKSUM_LEN: usize = 8;
+const TYPE_AT: usize = 156;
+const LINK_AT: usize = 157;
+const LINK_LEN: usize = 100;
+const MAGIC_AT: usize = 257;
+const MAGIC_LEN: usize = 6;
+const VERSION_AT: usize = 263;
+const VERSION_LEN: usize = 2;
+const UNAME_AT: usize = 265;
+const UNAME_LEN: usize = 32;
+const GNAME_AT: usize = 297;
+const GNAME_LEN: usize = 32;
+const DEVMAJOR_AT: usize = 329;
+const DEVMINOR_AT: usize = 337;
+const DEVICE_LEN: usize = 8;
+const PREFIX_AT: usize = 345;
+const PREFIX_LEN: usize = 155;
+
+// The two layouts that share those fields, one after the prefix's own place.
+//
+// A ustar header holds its prefix at 345 and twelve bytes of zero padding after it. A GNU header
+// holds no prefix: its legacy auxiliary area starts where the prefix would, with two timestamps, a
+// data offset, a four-slot sparse map and the sparse member's real size.
+const USTAR_PAD_AT: usize = 500;
+const GNU_ATIME_AT: usize = 345;
+const GNU_CTIME_AT: usize = 357;
+const GNU_OFFSET_AT: usize = 369;
+const GNU_LONGNAMES_AT: usize = 381;
+const GNU_LONGNAMES_LEN: usize = 4;
+const GNU_PAD_AT: usize = 385;
+const GNU_SPARSE_AT: usize = 386;
+const GNU_SPARSE_SLOTS: usize = 4;
+const GNU_SPARSE_SLOT_LEN: usize = 24;
+const GNU_EXTENDED_AT: usize = 482;
+const GNU_REALSIZE_AT: usize = 483;
+const GNU_REALSIZE_LEN: usize = 12;
+const NUMERIC_LEN: usize = 12;
+
+/// The bytes that a name field holds.
+const NAME_BYTES: usize = NAME_LEN;
+
+/// The bytes that a prefix field holds.
+const PREFIX_BYTES: usize = PREFIX_LEN;
+
+/// The whole header's bytes: a block.
+const USTAR_MAGIC: &[u8] = b"ustar\0";
+const USTAR_VERSION: &[u8] = b"00";
+const GNU_MAGIC: &[u8] = b"ustar ";
+const GNU_VERSION: &[u8] = b" \0";
+
+/// The type flag of a regular file.
+const TYPE_FILE: u8 = b'0';
+
+/// The type flag that old writers use for a regular file: a zero byte.
+const TYPE_FILE_OLD: u8 = 0;
+
+/// The type flag of a directory.
+const TYPE_DIRECTORY: u8 = b'5';
+
+/// The mode of a file that this writer makes.
+const FILE_MODE: u64 = 0o644;
+
+/// The mode of a directory that this writer makes.
+const DIRECTORY_MODE: u64 = 0o755;
+
+/// One header that [`parse`] read, and where its payload is.
+pub struct Entry {
+    /// The canonical path, with no trailing slash.
+    pub path: Vec<u8>,
+    /// [`KIND_FILE`] or [`KIND_DIRECTORY`].
+    pub kind: u8,
+    /// The payload's length: `0` for a directory.
+    pub size: usize,
+    /// Where the payload starts in the archive: `0` for a directory.
+    pub payload: usize,
+}
+
+/// A whole archive that [`parse`] checked.
+pub struct Archive {
+    /// The explicit headers, in the order that the archive holds them.
+    pub entries: Vec<Entry>,
+    /// The archive's length, counting its end blocks and any zero blocks after them.
+    pub length: usize,
+}
+
+/// Whether the bytes of `found` are exactly `expected`.
+fn same(found: &[u8], expected: &[u8]) -> bool {
+    if found.len() != expected.len() {
+        return false;
+    }
+    let mut at = 0;
+    while at < found.len() {
+        if found[at] != expected[at] {
+            return false;
+        }
+        at += 1;
+    }
+    true
+}
+
+/// Whether `expected` is at `at`.
+fn at_is(bytes: &[u8], at: usize, expected: &[u8]) -> bool {
+    same(&bytes[at..at + expected.len()], expected)
+}
+
+/// Whether the block at `at` is all zero.
+fn zero_at(bytes: &[u8], at: usize) -> bool {
+    let mut index = 0;
+    while index < BLOCK {
+        if bytes[at + index] != 0 {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+/// Whether every byte of `bytes[from..to]` is zero.
+fn all_zero(bytes: &[u8], from: usize, to: usize) -> bool {
+    let mut at = from;
+    while at < to {
+        if bytes[at] != 0 {
+            return false;
+        }
+        at += 1;
+    }
+    true
+}
+
+/// Whether `path` ends in a slash, which only a directory's header name may.
+pub fn ends_with_slash(path: &[u8]) -> bool {
+    path.len() > 0 && path[path.len() - 1] == b'/'
+}
+
+/// Whether a canonical path component may hold this byte: no ASCII control byte, no DEL, no
+/// backslash and no colon, which is [`layout.allowed_byte`].
+///
+/// A separator is not asked about here: a path holds one between two components, and [`check_path`]
+/// splits at it before it asks this.
+fn allowed_byte(byte: u8) -> bool
+    ensures { result ≡ layout.allowed_byte byte }
+{
+    if byte < 0x20 || byte == 0x7f || byte == b'\\' || byte == b':' {
+        return false;
+    }
+    true
+}
+
+/// The canonical relative policy, in the one place that both directions use it.
+///
+/// A canonical path is relative, holds at least one component, and has a component of at most
+/// [`MAX_COMPONENT_BYTES`] bytes, at most `limits.components` components, no `.` or `..`, no ASCII
+/// control byte, no backslash, no colon, and text that is UTF-8. There is no trailing slash: a
+/// header adds one for a directory, and [`parse`] takes it off again.
+pub fn check_path(text: &[u8], kind: u8, limits: &Limits) -> Result<(), Failure> {
+    if text.len() == 0 {
+        return Err(Failure::Data(Data::BadPath));
+    }
+    if text[0] == b'/' {
+        return Err(Failure::Data(Data::BadPath));
+    }
+    let mut components = 0;
+    let mut start = 0;
+    let mut at = 0;
+    while at <= text.len() {
+        if at == text.len() || text[at] == b'/' {
+            let part = &text[start..at];
+            if part.len() == 0 {
+                return Err(Failure::Data(Data::BadPath));
+            }
+            if part.len() == 1 && part[0] == b'.' {
+                return Err(Failure::Data(Data::BadPath));
+            }
+            if part.len() == 2 && part[0] == b'.' && part[1] == b'.' {
+                return Err(Failure::Data(Data::BadPath));
+            }
+            if part.len() > MAX_COMPONENT_BYTES {
+                return Err(Failure::Data(Data::ComponentTooLong));
+            }
+            let mut index = 0;
+            while index < part.len() {
+                if !allowed_byte(part[index]) {
+                    return Err(Failure::Data(Data::BadPath));
+                }
+                index += 1;
+            }
+            components += 1;
+            if components > limits.components {
+                return Err(Failure::Data(Data::TooManyComponents));
+            }
+            start = at + 1;
+        }
+        at += 1;
+    }
+    match String::from_utf8(text.to_vec()) {
+        Ok(_) => {},
+        Err(_) => return Err(Failure::Data(Data::BadPath)),
+    }
+    if kind == KIND_DIRECTORY || kind == KIND_FILE {
+        return Ok(());
+    }
+    Err(Failure::Data(Data::UnsupportedType))
+}
+
+/// Where a header name and prefix split `full`, as `(prefix length, name start, name length)`.
+///
+/// The whole path is the name while it fits. Otherwise the split is the longest prefix that leaves
+/// a name of at least one byte and at most [`NAME_BYTES`], with no prefix longer than
+/// [`PREFIX_BYTES`]. A path with no such split is [`Data::BadPath`]: ustar cannot hold it.
+fn split(full: &[u8]) -> Result<(usize, usize, usize), Failure> {
+    if full.len() <= NAME_BYTES {
+        return Ok((0, 0, full.len()));
+    }
+    let mut best: Option<usize> = None;
+    let mut at = 0;
+    while at < full.len() {
+        if full[at] == b'/' {
+            let name_bytes = full.len() - at - 1;
+            if at <= PREFIX_BYTES && name_bytes >= 1 && name_bytes <= NAME_BYTES {
+                best = Some(at);
+            }
+        }
+        at += 1;
+    }
+    match best {
+        Some(at) => Ok((at, at + 1, full.len() - at - 1)),
+        None => Err(Failure::Data(Data::BadPath)),
+    }
+}
+
+/// Copies `bytes` into the block at `at`.
+fn put_bytes(block: &mut [u8; BLOCK], at: usize, bytes: &[u8]) {
+    let mut index = 0;
+    while index < bytes.len() {
+        block[at + index] = bytes[index];
+        index += 1;
+    }
+}
+
+/// Writes `value` as octal digits and a zero into the block at `at`, over `width` bytes.
+///
+/// The field holds `width - 1` digits, which is ustar's own layout for every numeric field but the
+/// checksum. A value with more digits than that is [`Data::BadHeader`].
+fn put_octal(block: &mut [u8; BLOCK], at: usize, width: usize, value: u64) -> Result<(), Failure> {
+    if width < 2 {
+        return Err(Failure::Data(Data::BadHeader));
+    }
+    let digits = width - 1;
+    let mut rest = value;
+    let mut index = digits;
+    while index > 0 {
+        index -= 1;
+        block[at + index] = b'0' + (rest % 8) as u8;
+        rest /= 8;
+    }
+    if rest != 0 {
+        return Err(Failure::Data(Data::BadHeader));
+    }
+    block[at + digits] = 0;
+    Ok(())
+}
+
+/// The unsigned sum of the block, with the checksum field read as eight spaces.
+fn checksum_of(block: &[u8; BLOCK]) -> u32 {
+    let mut sum: u32 = 0;
+    let mut at = 0;
+    while at < BLOCK {
+        if at >= CHECKSUM_AT && at < CHECKSUM_AT + CHECKSUM_LEN {
+            sum += 0x20;
+        } else {
+            sum += block[at] as u32;
+        }
+        at += 1;
+    }
+    sum
+}
+
+/// Writes the checksum as six octal digits, a zero and a space.
+fn put_checksum(block: &mut [u8; BLOCK], value: u32) {
+    let mut rest = value as u64;
+    let mut index = 6;
+    while index > 0 {
+        index -= 1;
+        block[CHECKSUM_AT + index] = b'0' + (rest % 8) as u8;
+        rest /= 8;
+    }
+    block[CHECKSUM_AT + 6] = 0;
+    block[CHECKSUM_AT + 7] = b' ';
+}
+
+/// Appends one header for `path` to `out`, and checks the size it states.
+///
+/// A directory states no payload, and a payload is at most `limits.entry` bytes. The path is
+/// canonical, so a directory's header gets the trailing slash that its name field carries and a
+/// file's does not.
+pub fn append_header(
+    out: &mut Vec<u8>,
+    path: &[u8],
+    kind: u8,
+    size: usize,
+    limits: &Limits,
+) -> Result<(), Failure> {
+    check_path(path, kind, limits)?;
+    if size > limits.entry {
+        return Err(Failure::Data(Data::EntryTooLarge));
+    }
+    if kind == KIND_DIRECTORY && size != 0 {
+        return Err(Failure::Data(Data::DirectorySize));
+    }
+
+    // The name field, and, for a path that does not fit it, the prefix before it. A directory whose
+    // name fills the name field exactly cannot carry its slash as well; the type flag already says
+    // that it is a directory, so the name stands alone and a reader adds the slash back.
+    let mut full: Vec<u8> = Vec::new();
+    full.extend_from_slice(path);
+    if kind == KIND_DIRECTORY {
+        full.push(b'/');
+    }
+    let (prefix_bytes, name_start, name_bytes) = match split(&full) {
+        Ok(it) => it,
+        Err(failure) => {
+            if kind != KIND_DIRECTORY {
+                return Err(failure);
+            }
+            split(path)?
+        }
+    };
+
+    let mut block = [0u8; BLOCK];
+    put_bytes(&mut block, NAME_AT, &full[name_start..name_start + name_bytes]);
+    put_bytes(&mut block, PREFIX_AT, &full[..prefix_bytes]);
+    put_octal(&mut block, MODE_AT, MODE_LEN, if kind == KIND_DIRECTORY { DIRECTORY_MODE } else { FILE_MODE })?;
+    put_octal(&mut block, UID_AT, UID_LEN, 0)?;
+    put_octal(&mut block, GID_AT, GID_LEN, 0)?;
+    put_octal(&mut block, SIZE_AT, SIZE_LEN, size as u64)?;
+    put_octal(&mut block, MTIME_AT, MTIME_LEN, 0)?;
+    block[TYPE_AT] = if kind == KIND_DIRECTORY { TYPE_DIRECTORY } else { TYPE_FILE };
+    put_bytes(&mut block, MAGIC_AT, USTAR_MAGIC);
+    put_bytes(&mut block, VERSION_AT, USTAR_VERSION);
+    let sum = checksum_of(&block);
+    put_checksum(&mut block, sum);
+
+    append_block(out, &block, limits)
+}
+
+/// Appends `bytes` as they are, and checks the archive's bound.
+///
+/// This is what a payload's reads use: the zeros that pad the payload come once, at its end, so a
+/// payload is never padded in the middle of itself.
+pub fn append_raw(out: &mut Vec<u8>, bytes: &[u8], limits: &Limits) -> Result<(), Failure> {
+    if out.len() + bytes.len() > limits.archive {
+        return Err(Failure::Data(Data::ArchiveTooLarge));
+    }
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+/// Appends the zeros that pad `out` to a whole block, and checks the archive's bound.
+pub fn append_padding(out: &mut Vec<u8>, limits: &Limits) -> Result<(), Failure> {
+    let padding = padding_from(out.len());
+    if padding == 0 {
+        return Ok(());
+    }
+    if out.len() + padding > limits.archive {
+        return Err(Failure::Data(Data::ArchiveTooLarge));
+    }
+    let mut index = 0;
+    while index < padding {
+        out.push(0);
+        index += 1;
+    }
+    Ok(())
+}
+
+/// Appends `bytes`, which are whole blocks already, and checks the archive's bound.
+///
+/// The bound covers the block and the zeros that pad it, and it is checked before anything is
+/// appended, so a refused header leaves `out` as it was.
+fn append_block(out: &mut Vec<u8>, bytes: &[u8], limits: &Limits) -> Result<(), Failure> {
+    let used = out.len() + bytes.len();
+    let padding = padding_from(used);
+    if used + padding > limits.archive {
+        return Err(Failure::Data(Data::ArchiveTooLarge));
+    }
+    out.extend_from_slice(bytes);
+    let mut index = 0;
+    while index < padding {
+        out.push(0);
+        index += 1;
+    }
+    Ok(())
+}
+
+/// Appends the two zero blocks that end an archive.
+pub fn append_end(out: &mut Vec<u8>, limits: &Limits) -> Result<(), Failure> {
+    if out.len() + 2 * BLOCK > limits.archive {
+        return Err(Failure::Data(Data::ArchiveTooLarge));
+    }
+    let mut index = 0;
+    while index < 2 * BLOCK {
+        out.push(0);
+        index += 1;
+    }
+    Ok(())
+}
+
+/// The bytes of one field, up to the first zero, which must end it.
+///
+/// `None` is a field with a zero before its end: everything after the first one must be a zero too,
+/// since Linux and every writer pad with zeros.
+fn field(bytes: &[u8], at: usize, len: usize) -> Option<&[u8]> {
+    let mut end = len;
+    let mut terminated = false;
+    let mut index = 0;
+    while index < len {
+        let byte = bytes[at + index];
+        if terminated {
+            if byte != 0 {
+                return None;
+            }
+        } else if byte == 0 {
+            terminated = true;
+            end = index;
+        }
+        index += 1;
+    }
+    Some(&bytes[at..at + end])
+}
+
+/// The number that an octal field holds.
+///
+/// The field is leading spaces, then octal digits, then zeros and spaces, and it must hold at least
+/// one digit. A first byte with its high bit set is base-256, which this subset does not read.
+fn octal(bytes: &[u8], at: usize, len: usize) -> Result<u64, Failure> {
+    if bytes[at] & 0x80 != 0 {
+        return Err(Failure::Data(Data::Base256));
+    }
+    let mut index = 0;
+    while index < len && bytes[at + index] == b' ' {
+        index += 1;
+    }
+    let mut digits = 0;
+    let mut value: u64 = 0;
+    while index < len {
+        let byte = bytes[at + index];
+        if byte < b'0' || byte > b'7' {
+            break;
+        }
+        if digits >= 21 {
+            return Err(Failure::Data(Data::BadHeader));
+        }
+        value = value * 8 + (byte - b'0') as u64;
+        digits += 1;
+        index += 1;
+    }
+    if digits == 0 {
+        return Err(Failure::Data(Data::BadHeader));
+    }
+    while index < len {
+        let byte = bytes[at + index];
+        if byte != 0 && byte != b' ' {
+            return Err(Failure::Data(Data::BadHeader));
+        }
+        index += 1;
+    }
+    Ok(value)
+}
+
+/// The number that an unused octal field holds, which may be fields of zeros only.
+///
+/// A header always states `mode`, `uid`, `gid` and `mtime`, and this subset never applies them; a
+/// file and a directory carry no device number, so `devmajor` and `devminor` are unused. Writers
+/// leave the unused ones as zeros rather than digits, and some leave a stated one blank: an all-zero
+/// or all-blank field is `0` here, and anything else is [`octal`]. Python's own writer leaves a
+/// non-device `devmajor` and `devminor` entirely NUL, and GNU's leaves its auxiliary timestamps the
+/// same way. The `size` and the checksum are never absent: those two are [`octal`] alone.
+fn octal_or_absent(bytes: &[u8], at: usize, len: usize) -> Result<u64, Failure> {
+    let mut index = 0;
+    while index < len {
+        if bytes[at + index] != 0 && bytes[at + index] != b' ' {
+            return octal(bytes, at, len);
+        }
+        index += 1;
+    }
+    Ok(0)
+}
+
+/// Checks that a metadata field is a text with zeros after its end.
+///
+/// `uname` and `gname` are the only textual fields that a header may fill: this writer leaves both
+/// empty, GNU's writes a user and a group name, and Python's leaves them empty. Whatever they hold,
+/// they are padded with zeros after the text's own zero, which is the syntax this checks.
+fn check_field(bytes: &[u8], at: usize, len: usize) -> Result<(), Failure> {
+    match field(bytes, at, len) {
+        Some(_) => Ok(()),
+        None => Err(Failure::Data(Data::BadHeader)),
+    }
+}
+
+/// Checks GNU's legacy auxiliary area for an ordinary regular file or a directory.
+///
+/// It holds `atime` and `ctime`, a `offset`, four sparse slots of an offset and a length, an
+/// `isextended` marker and the sparse member's `realsize`. A non-sparse member that GNU's own
+/// writer makes leaves all of it zero, and Python's leaves it zero too. A nonzero sparse slot, a
+/// nonzero `offset`, a nonzero `isextended` or a nonzero `realsize` marks a sparse member or a
+/// continued one, which this subset does not carry; a byte out of place in `longnames` or in the
+/// last padding block is a header that is not the syntax it claims.
+fn check_gnu_area(bytes: &[u8], at: usize) -> Result<(), Failure> {
+    let _atime = octal_or_absent(bytes, at + GNU_ATIME_AT, NUMERIC_LEN)?;
+    let _ctime = octal_or_absent(bytes, at + GNU_CTIME_AT, NUMERIC_LEN)?;
+    if octal_or_absent(bytes, at + GNU_OFFSET_AT, NUMERIC_LEN)? != 0 {
+        return Err(Failure::Data(Data::UnsupportedType));
+    }
+    if !all_zero(bytes, at + GNU_LONGNAMES_AT, at + GNU_LONGNAMES_AT + GNU_LONGNAMES_LEN) {
+        return Err(Failure::Data(Data::BadHeader));
+    }
+    if bytes[at + GNU_PAD_AT] != 0 {
+        return Err(Failure::Data(Data::BadHeader));
+    }
+    let mut slot = 0;
+    while slot < GNU_SPARSE_SLOTS {
+        let start = at + GNU_SPARSE_AT + slot * GNU_SPARSE_SLOT_LEN;
+        if octal_or_absent(bytes, start, NUMERIC_LEN)? != 0 {
+            return Err(Failure::Data(Data::UnsupportedType));
+        }
+        if octal_or_absent(bytes, start + NUMERIC_LEN, NUMERIC_LEN)? != 0 {
+            return Err(Failure::Data(Data::UnsupportedType));
+        }
+        slot += 1;
+    }
+    if bytes[at + GNU_EXTENDED_AT] != 0 {
+        return Err(Failure::Data(Data::UnsupportedType));
+    }
+    if octal_or_absent(bytes, at + GNU_REALSIZE_AT, GNU_REALSIZE_LEN)? != 0 {
+        return Err(Failure::Data(Data::UnsupportedType));
+    }
+    if !all_zero(bytes, at + GNU_REALSIZE_AT + GNU_REALSIZE_LEN, at + BLOCK) {
+        return Err(Failure::Data(Data::BadHeader));
+    }
+    Ok(())
+}
+
+/// The checksum that the block at `at` records.
+fn recorded_checksum(bytes: &[u8], at: usize) -> Result<u32, Failure> {
+    let value = octal(bytes, at + CHECKSUM_AT, CHECKSUM_LEN)?;
+    if value > 0xffff {
+        return Err(Failure::Data(Data::BadHeader));
+    }
+    Ok(value as u32)
+}
+
+/// The unsigned sum of the block at `at`, with the checksum field read as eight spaces.
+fn computed_checksum(bytes: &[u8], at: usize) -> u32 {
+    let mut sum: u32 = 0;
+    let mut index = 0;
+    while index < BLOCK {
+        if index >= CHECKSUM_AT && index < CHECKSUM_AT + CHECKSUM_LEN {
+            sum += 0x20;
+        } else {
+            sum += bytes[at + index] as u32;
+        }
+        index += 1;
+    }
+    sum
+}
+
+/// The zeros that reach the next whole block from `used` bytes: [`layout.padding_of`].
+///
+/// This is the writer's own calculation. [`append_padding`] and [`append_block`] call it before they
+/// push a zero, and [`padded`] is the same padding added to a length, so the bytes that the writer
+/// pads a payload with are the bytes that the reader's [`next_header`] steps over.
+fn padding_from(used: usize) -> usize
+    ensures { result ≡ layout.padding_of used }
+{
+    (BLOCK - used % BLOCK) % BLOCK
+}
+
+/// Rounds a payload's length up to whole blocks, which is [`layout.padded_length`].
+///
+/// The second `%` is what makes a size that is already whole stay as it is: `(512 - 0) % 512` is
+/// zero, so a whole block needs no zeros after it.
+fn padded(size: usize) -> usize
+    ensures { result ≡ layout.padded_length size }
+{
+    size + (BLOCK - size % BLOCK) % BLOCK
+}
+
+/// Where a header's payload starts: the block after it.
+fn payload_start(at: usize) -> usize
+    ensures { result ≡ layout.header_end at }
+{
+    at + BLOCK
+}
+
+/// Where the next header starts: after the payload and the zeros that pad it to a whole block.
+fn next_header(at: usize, size: usize) -> usize
+    ensures { result ≡ layout.next_header at size }
+{
+    at + BLOCK + padded(size)
+}
+
+/// The `prefix/name` join that a ustar header's two name fields make.
+///
+/// The prefix is only passed when it is non-empty, so the join always adds its separator; the
+/// canonical path that comes out is the one that [`check_path`] then reads.
+fn with_prefix(prefix: &[u8], name: &[u8]) -> Vec<u8>
+    ensures { result ≡ layout.joined_path prefix.now name.now }
+{
+    let mut path: Vec<u8> = Vec::new();
+    path.extend_from_slice(prefix);
+    path.push(b'/');
+    path.extend_from_slice(name);
+    path
+}
+
+/// Reads one header at `at`, and answers the entry, the type flag and the payload's length.
+fn read_header(bytes: &[u8], at: usize, limits: &Limits) -> Result<(Entry, usize), Failure> {
+    // The checksum first: until it matches, no other field can be trusted.
+    let recorded = recorded_checksum(bytes, at)?;
+    if recorded != computed_checksum(bytes, at) {
+        return Err(Failure::Data(Data::BadChecksum));
+    }
+
+    // ustar's magic and version, or GNU's two bytes in their place.
+    let ustar = at_is(bytes, at + MAGIC_AT, USTAR_MAGIC);
+    if ustar {
+        if !at_is(bytes, at + VERSION_AT, USTAR_VERSION) {
+            return Err(Failure::Data(Data::NotUstar));
+        }
+    } else if at_is(bytes, at + MAGIC_AT, GNU_MAGIC) {
+        if !at_is(bytes, at + VERSION_AT, GNU_VERSION) {
+            return Err(Failure::Data(Data::NotUstar));
+        }
+    } else {
+        return Err(Failure::Data(Data::NotUstar));
+    }
+
+    // The type first: a link, an extension record or a special file has no meaning here, and the
+    // fields that follow are only the ones that these two types have.
+    let typeflag = bytes[at + TYPE_AT];
+    let kind = if typeflag == TYPE_FILE || typeflag == TYPE_FILE_OLD {
+        KIND_FILE
+    } else if typeflag == TYPE_DIRECTORY {
+        KIND_DIRECTORY
+    } else {
+        return Err(Failure::Data(Data::UnsupportedType));
+    };
+
+    // Every numeric field, for its syntax and for the size that bounds the rest. The size and the
+    // checksum are the two that a header cannot leave out.
+    let _mode = octal_or_absent(bytes, at + MODE_AT, MODE_LEN)?;
+    let _uid = octal_or_absent(bytes, at + UID_AT, UID_LEN)?;
+    let _gid = octal_or_absent(bytes, at + GID_AT, GID_LEN)?;
+    let _mtime = octal_or_absent(bytes, at + MTIME_AT, MTIME_LEN)?;
+    let _major = octal_or_absent(bytes, at + DEVMAJOR_AT, DEVICE_LEN)?;
+    let _minor = octal_or_absent(bytes, at + DEVMINOR_AT, DEVICE_LEN)?;
+    let size = octal(bytes, at + SIZE_AT, SIZE_LEN)?;
+    if size > limits.entry as u64 {
+        return Err(Failure::Data(Data::EntryTooLarge));
+    }
+    let size = size as usize;
+
+    // The two name fields, and then the area that the two layouts put after them.
+    check_field(bytes, at + UNAME_AT, UNAME_LEN)?;
+    check_field(bytes, at + GNAME_AT, GNAME_LEN)?;
+    if ustar {
+        // A ustar header's last twelve bytes are padding, after its prefix.
+        if !all_zero(bytes, at + USTAR_PAD_AT, at + BLOCK) {
+            return Err(Failure::Data(Data::BadHeader));
+        }
+    } else {
+        check_gnu_area(bytes, at)?;
+    }
+
+    // A name here is a path, not a link's target.
+    match field(bytes, at + LINK_AT, LINK_LEN) {
+        Some(link) => {
+            if link.len() != 0 {
+                return Err(Failure::Data(Data::LinkName));
+            }
+        }
+        None => return Err(Failure::Data(Data::BadHeader)),
+    }
+
+    // The name, and the prefix that only a ustar header has.
+    let name = match field(bytes, at + NAME_AT, NAME_LEN) {
+        Some(name) => name,
+        None => return Err(Failure::Data(Data::BadHeader)),
+    };
+    if name.len() == 0 {
+        return Err(Failure::Data(Data::BadPath));
+    }
+    let prefix = if ustar {
+        match field(bytes, at + PREFIX_AT, PREFIX_LEN) {
+            Some(prefix) => prefix,
+            None => return Err(Failure::Data(Data::BadHeader)),
+        }
+    } else {
+        &bytes[at + PREFIX_AT..at + PREFIX_AT]
+    };
+
+    let mut path: Vec<u8> = if prefix.len() != 0 {
+        with_prefix(prefix, name)
+    } else {
+        name.to_vec()
+    };
+    if kind == KIND_DIRECTORY && ends_with_slash(&path) {
+        path.truncate(path.len() - 1);
+    }
+    check_path(&path, kind, limits)?;
+    if kind == KIND_DIRECTORY && size != 0 {
+        return Err(Failure::Data(Data::DirectorySize));
+    }
+    if kind == KIND_FILE && ends_with_slash(&path) {
+        return Err(Failure::Data(Data::BadPath));
+    }
+
+    let payload = payload_start(at);
+    let next = next_header(at, size);
+    if next > bytes.len() || next <= at {
+        return Err(Failure::Data(Data::Truncated));
+    }
+    Ok((
+        Entry {
+            path,
+            kind,
+            size,
+            payload: if kind == KIND_FILE { payload } else { 0 },
+        },
+        size,
+    ))
+}
+
+/// Reads a whole archive, and checks every byte of it.
+///
+/// The answer holds the explicit headers in the order that the archive holds them, and nothing for
+/// the directories that they only imply: [`crate::manifest`] materializes those. The archive must
+/// end with two zero blocks, and every block after them must be a zero block too.
+pub fn parse(bytes: &[u8], limits: &Limits) -> Result<Archive, Failure> {
+    if bytes.len() > limits.archive {
+        return Err(Failure::Data(Data::ArchiveTooLarge));
+    }
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut at = 0;
+    loop {
+        if at + BLOCK > bytes.len() {
+            return Err(Failure::Data(Data::Truncated));
+        }
+        if zero_at(bytes, at) {
+            if at + 2 * BLOCK > bytes.len() {
+                return Err(Failure::Data(Data::MissingEnd));
+            }
+            if !zero_at(bytes, at + BLOCK) {
+                return Err(Failure::Data(Data::MissingEnd));
+            }
+            if bytes.len() % BLOCK != 0 {
+                return Err(Failure::Data(Data::TrailingGarbage));
+            }
+            let mut rest = at + 2 * BLOCK;
+            while rest < bytes.len() {
+                if !zero_at(bytes, rest) {
+                    return Err(Failure::Data(Data::NonZeroAfterEnd));
+                }
+                rest += BLOCK;
+            }
+            return Ok(Archive {
+                entries,
+                length: bytes.len(),
+            });
+        }
+        if entries.len() >= limits.entries {
+            return Err(Failure::Data(Data::TooManyEntries));
+        }
+        let (entry, size) = read_header(bytes, at, limits)?;
+        let next = next_header(at, size);
+        // The zeros that pad a payload are part of the syntax, not room for anything else.
+        if !all_zero(bytes, at + BLOCK + size, next) {
+            return Err(Failure::Data(Data::BadPadding));
+        }
+        entries.push(entry);
+        at = next;
+    }
+}

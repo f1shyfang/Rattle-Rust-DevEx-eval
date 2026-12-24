@@ -1,0 +1,462 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+pub mod Regex
+pub mod Replace
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+pub from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.sd.specs use allowed, fuel, is_empty, matches_at, resume, steps, walk
+from native.Bool use eqb-eq-true_iff, eqb-eq-false_iff
+from native.List use drop, length, length-drop, length-eq-zero_iff, take
+from std.Bool use Bool, false, true, true≢false
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The equations of one step of the scan, and the facts about its measure.
+--
+-- Each `walk-*` lemma is one way that `walk` unfolds on `suc fuel`, so a goal about a step is a
+-- rewrite away from a goal about the whole scan. `measure-*` says that such a step takes the
+-- measure of the state down by at least one, whatever the step was, which is what the loop's
+-- decrease needs. `fuel-enough` says that the specification's own fuel covers that measure, so
+-- `resume` never has to ask how much fuel is left, and a step always leaves the rest enough.
+--
+-- These statements are checked: see the README's audit note. They were checked against the AnTT
+-- that is pinned in this repository's `rattle` module, over the same `native`/`std` modules that a
+-- crate's AnTT project mounts, with the spec's definitions beside them. `walk` is an `abbrev`, so
+-- these hold by computation and need no `unfolding` line.
+
+-- `walk` gives the source back once the fuel is gone.
+pub walk-zero : (find repl : List ℕ) (limit made : ℕ) (skip : Bool) (src : List ℕ)
+    → walk find repl limit made skip src zero ≡ src
+walk-zero find repl limit made skip src = refl
+
+-- With no replacement allowed, a step copies the whole rest of the source and the scan is over.
+pub walk-done : (find repl : List ℕ) (limit made : ℕ) (skip : Bool) (src : List ℕ) (left : ℕ)
+    → allowed limit made ≡ false
+    → walk find repl limit made skip src (suc left) ≡ src
+walk-done find repl limit made skip src left denied = grind
+
+-- A step that finds no match copies one byte, and the next step may match again.
+pub walk-copied :
+    (find repl : List ℕ) (limit made : ℕ) (skip : Bool) (x : ℕ) (xs : List ℕ) (left : ℕ)
+    → allowed limit made ≡ true
+    → matches_at find (x ∷ xs) ≡ false
+    → walk find repl limit made skip (x ∷ xs) (suc left)
+      ≡ x ∷ walk find repl limit made false xs left
+walk-copied find repl limit made skip x xs left ok unmatched = grind
+
+-- A step at the end of the source stops without copying anything.
+pub walk-ended : (find repl : List ℕ) (limit made : ℕ) (skip : Bool) (left : ℕ)
+    → allowed limit made ≡ true
+    → matches_at find [] ≡ false
+    → walk find repl limit made skip [] (suc left) ≡ []
+walk-ended find repl limit made skip left ok unmatched = grind
+
+-- A step that matches a `find` of some bytes replaces it and goes on after them.
+pub walk-replaced : (find repl : List ℕ) (limit made : ℕ) (src : List ℕ) (left : ℕ)
+    → allowed limit made ≡ true
+    → matches_at find src ≡ true
+    → is_empty find ≡ false
+    → walk find repl limit made false src (suc left)
+      ≡ repl ++ walk find repl limit (suc made) false (drop (length find) src) left
+walk-replaced find repl limit made src left ok found plain = grind
+
+-- An empty `find` matches without taking a byte, and the next step copies one: this is where the
+-- scan would stall without `skip`.
+pub walk-empty-replaced : (find repl : List ℕ) (limit made : ℕ) (src : List ℕ) (left : ℕ)
+    → allowed limit made ≡ true
+    → matches_at find src ≡ true
+    → is_empty find ≡ true
+    → walk find repl limit made false src (suc left)
+      ≡ repl ++ walk find repl limit (suc made) true src left
+walk-empty-replaced find repl limit made src left ok found blank = grind
+
+-- Setting `skip` takes no byte and still takes the measure down by one.
+pub measure-skip : (src : List ℕ) → steps true src < steps false src
+measure-skip src = omega
+
+-- Copying a byte takes the measure down, whether or not the step before it had skipped.
+pub measure-copy : (skip : Bool) (x : ℕ) (xs : List ℕ) → steps false xs < steps skip (x ∷ xs)
+measure-copy true x xs = omega
+measure-copy false x xs = omega
+
+-- Replacing a `find` of one byte or more takes the measure down as well: the source gets shorter.
+pub measure-drops : (skip : Bool) (n : ℕ) (src : List ℕ)
+    → zero < length src
+    → steps false (drop (suc n) src) < steps skip src
+measure-drops true n src positive = omega only (length-drop (suc n) src, positive)
+measure-drops false n src positive = omega only (length-drop (suc n) src, positive)
+
+-- The fuel of a state covers its measure, so a scan started with `fuel` -- which is what `replaced`
+-- and `resume` do -- always finishes, and one step leaves the rest enough of it.
+pub fuel-enough : (skip : Bool) (src : List ℕ) → steps skip src < fuel src
+fuel-enough true src = omega
+fuel-enough false src = omega
+
+-- `resume` is `walk` with that fuel, which is how the loop's invariant talks about the rest.
+pub resume-unfolds : (find repl : List ℕ) (limit made : ℕ) (skip : Bool) (rest : List ℕ)
+    → resume find repl limit made skip rest ≡ walk find repl limit made skip rest (fuel rest)
+resume-unfolds find repl limit made skip rest = refl
+
+-- It answers the goals that the crate's functions leave, with the equations above. What each
+-- function's `needs` record looks like is the compiler's to say, so this file writes no answer by
+-- name for them: the tactic is asked instead, and a goal it leaves is answered in `proofs/` once
+-- the build prints its name and what it knows.
+-- ## Splitting a `Bool`
+
+-- `cond` and the tests are defined by cases on a `Bool`, so a proof about a test starts here.
+abbrev pub bool-ways : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+bool-ways true = inl refl
+bool-ways false = inr refl
+
+-- ## The measure, by the shape of its state
+
+pub steps-false-suc : (src : List ℕ) → steps false src ≡ suc (steps true src)
+steps-false-suc src = omega
+
+pub steps-true-empty : (src : List ℕ) → length src ≡ zero → steps true src ≡ zero
+steps-true-empty src none = omega only (none)
+
+pub steps-false-empty : (src : List ℕ) → length src ≡ zero → steps false src ≡ suc zero
+steps-false-empty src none = omega only (none)
+
+-- A step that copies a byte takes two off the measure, and one that replaces a `find` of a byte or
+-- more takes it to at most what a copy of one byte leaves.
+pub steps-true-drop : (src : List ℕ) → zero < length src
+    → steps true src ≡ suc (steps false (drop 1 src))
+steps-true-drop src positive = omega only (length-drop 1 src, positive)
+
+pub steps-false-drop : (src : List ℕ) → zero < length src
+    → steps false src ≡ suc (suc (steps false (drop 1 src)))
+steps-false-drop src positive = omega only (length-drop 1 src, positive)
+
+-- Replacing a `find` of one byte or more leaves at most the measure of a copy of one byte, whatever
+-- the source, since `drop k` shortens it by `k`.
+pub measure-drop-find : (k : ℕ) (src : List ℕ) → zero < k → zero < length src
+    → steps false (drop k src) ≤ steps true src
+measure-drop-find k src needed positive = omega only (length-drop k src, needed, positive)
+
+pub fuel-suc : (src : List ℕ) → fuel src ≡ suc (steps false src)
+fuel-suc src = omega
+
+-- ## What `is_empty` says about a length
+
+pub is-empty-true : (rest : List ℕ) → is_empty rest ≡ true → length rest ≡ zero
+is-empty-true rest yes-it = (eqb-eq-true_iff (length rest) zero).0 yes-it
+
+pub is-empty-false : (rest : List ℕ) → is_empty rest ≡ false → zero < length rest
+is-empty-false rest not-it =
+    let cases : (length rest ≡ zero) ⊎ (zero < length rest) = omega in
+    elim cases [
+      inl same ↦ absurd (((eqb-eq-false_iff (length rest) zero).0 not-it) same)
+    | inr positive ↦ positive
+    ]
+
+pub is-empty-nil : is_empty [] ≡ true
+is-empty-nil = refl
+
+pub matches-nil : (find : List ℕ) → is_empty find ≡ false → matches_at find [] ≡ false
+matches-nil [] blank = blank
+matches-nil (x ∷ xs) blank = refl
+
+-- A match needs a byte in the source.
+pub source-pos : (find src : List ℕ) → matches_at find src ≡ true → is_empty find ≡ false
+    → zero < length src
+source-pos find [] found blank =
+    absurd (true≢false (sym found ∙ matches-nil find blank))
+source-pos find (x ∷ xs) found blank = omega
+
+-- ## `walk`, in each way a step can go
+--
+-- Each one unfolds `walk` at a `suc` fuel with the facts that choose the way. A `Bool` is a
+-- variable here, so that the goal's own `skip` is the one these lemmas talk about, and the way is
+-- therefore named by a hypothesis.
+
+pub walk-denied : (find repl : List ℕ) (limit made : ℕ) (skip : Bool) (src : List ℕ) (n : ℕ)
+    → allowed limit made ≡ false → walk find repl limit made skip src n ≡ src
+walk-denied find repl limit made skip src zero denied = refl
+walk-denied find repl limit made skip src (suc n) denied = grind only (denied)
+
+pub walk-stopped-skip : (find repl : List ℕ) (limit made : ℕ) (skip : Bool) (src : List ℕ) (n : ℕ)
+    → allowed limit made ≡ true → skip ≡ true → is_empty src ≡ true
+    → walk find repl limit made skip src n ≡ []
+walk-stopped-skip find repl limit made skip src zero ok skipped empty =
+    (length-eq-zero_iff src).0 (is-empty-true src empty)
+walk-stopped-skip find repl limit made skip src (suc n) ok skipped empty =
+    grind only (ok, skipped, empty)
+
+pub walk-stopped-unmatched :
+    (find repl : List ℕ) (limit made : ℕ) (skip : Bool) (src : List ℕ) (n : ℕ)
+    → allowed limit made ≡ true → matches_at find src ≡ false → is_empty src ≡ true
+    → walk find repl limit made skip src n ≡ []
+walk-stopped-unmatched find repl limit made skip src zero ok unmatched empty =
+    (length-eq-zero_iff src).0 (is-empty-true src empty)
+walk-stopped-unmatched find repl limit made skip src (suc n) ok unmatched empty =
+    grind only (ok, unmatched, empty)
+
+pub walk-copied-skip : (find repl : List ℕ) (limit made : ℕ) (skip : Bool) (src : List ℕ) (n : ℕ)
+    → allowed limit made ≡ true → skip ≡ true → is_empty src ≡ false
+    → walk find repl limit made skip src (suc n)
+      ≡ take 1 src ++ walk find repl limit made false (drop 1 src) n
+walk-copied-skip find repl limit made skip src n ok skipped nonempty =
+    grind only (ok, skipped, nonempty)
+
+pub walk-copied-unmatched :
+    (find repl : List ℕ) (limit made : ℕ) (skip : Bool) (src : List ℕ) (n : ℕ)
+    → allowed limit made ≡ true → skip ≡ false → matches_at find src ≡ false
+    → is_empty src ≡ false
+    → walk find repl limit made skip src (suc n)
+      ≡ take 1 src ++ walk find repl limit made false (drop 1 src) n
+walk-copied-unmatched find repl limit made skip src n ok not-skipped unmatched nonempty =
+    grind only (ok, not-skipped, unmatched, nonempty)
+
+pub walk-matched : (find repl : List ℕ) (limit made : ℕ) (skip : Bool) (src : List ℕ) (n : ℕ)
+    → allowed limit made ≡ true → skip ≡ false → matches_at find src ≡ true
+    → is_empty find ≡ true
+    → walk find repl limit made skip src (suc n)
+      ≡ repl ++ walk find repl limit (suc made) true src n
+walk-matched find repl limit made skip src n ok not-skipped found blank =
+    grind only (ok, not-skipped, found, blank)
+
+pub walk-dropped : (find repl : List ℕ) (limit made : ℕ) (skip : Bool) (src : List ℕ) (n : ℕ)
+    → allowed limit made ≡ true → skip ≡ false → matches_at find src ≡ true
+    → is_empty find ≡ false
+    → walk find repl limit made skip src (suc n)
+      ≡ repl ++ walk find repl limit (suc made) false (drop (length find) src) n
+walk-dropped find repl limit made skip src n ok not-skipped found plain =
+    grind only (ok, not-skipped, found, plain)
+
+-- ## The measure of a state whose `skip` is known
+--
+-- `steps` tests `skip`, so a proof that knows which way a step goes says so to `omega`.
+
+pub steps-of-skip : (skip : Bool) (src : List ℕ) → skip ≡ true → steps skip src ≡ steps true src
+steps-of-skip skip src skipped = ap (λ b. steps b src) skipped
+
+pub steps-of-unskipped : (skip : Bool) (src : List ℕ) → skip ≡ false
+    → steps skip src ≡ steps false src
+steps-of-unskipped skip src not-skipped = ap (λ b. steps b src) not-skipped
+
+-- ## The fuel of a state is enough
+--
+-- A step always takes the measure down, and the tests decide a step from `skip`, `matches_at` and
+-- `is_empty` alone. So a scan started with the measure of its state, or with any more fuel, gives
+-- one answer: the extra fuel has nothing left to do. `bound` is there so that the induction is on a
+-- number that every recursive call reduces, since a step may need two fuels of the same new state.
+
+pub walk-stable :
+    (bound : ℕ) (find repl : List ℕ) (limit made : ℕ) (skip : Bool) (src : List ℕ) (n : ℕ)
+    → steps skip src ≤ n → n ≤ bound
+    → walk find repl limit made skip src n ≡ walk find repl limit made skip src (steps skip src)
+walk-stable zero find repl limit made skip src n le bound-le =
+    let same : n ≡ steps skip src = omega only (le, bound-le) in
+    ap (λ k. walk find repl limit made skip src k) same
+walk-stable (suc b) find repl limit made skip src zero le bound-le =
+    let same : zero ≡ steps skip src = omega only (le) in
+    ap (λ k. walk find repl limit made skip src k) same
+walk-stable (suc b) find repl limit made skip src (suc m) le bound-le =
+    elim (bool-ways (allowed limit made)) [
+      inl ok ↦
+        elim (bool-ways skip) [
+          inl skipped ↦
+            elim (bool-ways (is_empty src)) [
+              inl empty ↦
+                walk-stopped-skip find repl limit made skip src (suc m) ok skipped empty
+                  ∙ sym (walk-stopped-skip find repl limit made skip src
+                      (steps skip src) ok skipped empty)
+            | inr nonempty ↦
+                walk-copied-skip find repl limit made skip src m ok skipped nonempty
+                  ∙ ap (λ t. take 1 src ++ t)
+                      (walk-stable b find repl limit made false (drop 1 src) m
+                        (omega only
+                          (le, steps-of-skip skip src skipped,
+                           steps-true-drop src (is-empty-false src nonempty)))
+                        (omega only (bound-le)))
+                  ∙ sym (walk-copied-skip find repl limit made skip src
+                      (steps false (drop 1 src)) ok skipped nonempty)
+                  ∙ sym (ap (λ k. walk find repl limit made skip src k)
+                      (steps-of-skip skip src skipped
+                        ∙ steps-true-drop src (is-empty-false src nonempty)))
+            ]
+        | inr not-skipped ↦
+            elim (bool-ways (matches_at find src)) [
+              inl found ↦
+                elim (bool-ways (is_empty find)) [
+                  inl blank ↦
+                    walk-matched find repl limit made skip src m ok not-skipped found blank
+                      ∙ ap (λ t. repl ++ t)
+                          (walk-stable b find repl limit (suc made) true src m
+                            (omega only (le, steps-of-unskipped skip src not-skipped,
+                              steps-false-suc src))
+                            (omega only (bound-le)))
+                      ∙ sym (walk-matched find repl limit made skip src (steps true src)
+                          ok not-skipped found blank)
+                      ∙ sym (ap (λ k. walk find repl limit made skip src k)
+                          (steps-of-unskipped skip src not-skipped ∙ steps-false-suc src))
+                | inr plain ↦
+                    walk-dropped find repl limit made skip src m ok not-skipped found plain
+                      ∙ ap (λ t. repl ++ t)
+                          (walk-stable b find repl limit (suc made) false (drop (length find) src) m
+                              (omega only
+                                (le, steps-of-unskipped skip src not-skipped, steps-false-suc src,
+                                 measure-drop-find (length find) src (is-empty-false find plain)
+                                   (source-pos find src found plain)))
+                              (omega only (bound-le))
+                            ∙ sym (walk-stable b find repl limit (suc made) false (drop (length find) src)
+                                (steps true src)
+                                (measure-drop-find (length find) src (is-empty-false find plain)
+                                  (source-pos find src found plain))
+                                (omega only (le, bound-le, steps-of-unskipped skip src not-skipped,
+                                  steps-false-suc src))))
+                      ∙ sym (walk-dropped find repl limit made skip src (steps true src)
+                          ok not-skipped found plain)
+                      ∙ sym (ap (λ k. walk find repl limit made skip src k)
+                          (steps-of-unskipped skip src not-skipped ∙ steps-false-suc src))
+                ]
+            | inr unmatched ↦
+                elim (bool-ways (is_empty src)) [
+                  inl empty ↦
+                    walk-stopped-unmatched find repl limit made skip src (suc m)
+                        ok unmatched empty
+                      ∙ sym (walk-stopped-unmatched find repl limit made skip src
+                          (steps skip src) ok unmatched empty)
+                | inr nonempty ↦
+                    walk-copied-unmatched find repl limit made skip src m
+                        ok not-skipped unmatched nonempty
+                      ∙ ap (λ t. take 1 src ++ t)
+                          (walk-stable b find repl limit made false (drop 1 src) m
+                              (omega only
+                                (le, steps-of-unskipped skip src not-skipped,
+                                 steps-false-drop src (is-empty-false src nonempty)))
+                              (omega only (bound-le))
+                            ∙ sym (walk-stable b find repl limit made false (drop 1 src)
+                                (suc (steps false (drop 1 src))) omega
+                                (omega only
+                                  (le, bound-le, steps-of-unskipped skip src not-skipped,
+                                   steps-false-drop src (is-empty-false src nonempty)))))
+                      ∙ sym (walk-copied-unmatched find repl limit made skip src
+                          (suc (steps false (drop 1 src))) ok not-skipped unmatched nonempty)
+                      ∙ sym (ap (λ k. walk find repl limit made skip src k)
+                          (steps-of-unskipped skip src not-skipped
+                            ∙ steps-false-drop src (is-empty-false src nonempty)))
+                ]
+            ]
+        ]
+    | inr denied ↦
+        walk-denied find repl limit made skip src (suc m) denied
+          ∙ sym (walk-denied find repl limit made skip src (steps skip src) denied)
+    ]
+
+-- ## What a part-done scan still owes, one step at a time
+--
+-- The invariant of `replace_into` says that the output so far, followed by what the rest still
+-- becomes, is what the whole source becomes. Each lemma here is one step of the loop: what it
+-- wrote, followed by what the new rest still owes, is what the old state owed. `resume` uses the
+-- fuel of `rest` alone, so each one leans on `walk-stable` for the fuel that a step leaves over.
+
+pub resume-denied : (find repl : List ℕ) (limit made : ℕ) (skip : Bool) (rest : List ℕ)
+    → allowed limit made ≡ false → resume find repl limit made skip rest ≡ rest
+resume-denied find repl limit made skip rest denied =
+    resume-unfolds find repl limit made skip rest
+      ∙ walk-denied find repl limit made skip rest (fuel rest) denied
+
+pub resume-stopped-skip : (find repl : List ℕ) (limit made : ℕ) (skip : Bool) (rest : List ℕ)
+    → allowed limit made ≡ true → skip ≡ true → is_empty rest ≡ true
+    → resume find repl limit made skip rest ≡ []
+resume-stopped-skip find repl limit made skip rest ok skipped empty =
+    resume-unfolds find repl limit made skip rest
+      ∙ walk-stopped-skip find repl limit made skip rest (fuel rest) ok skipped empty
+
+pub resume-stopped-unmatched :
+    (find repl : List ℕ) (limit made : ℕ) (skip : Bool) (rest : List ℕ)
+    → allowed limit made ≡ true → skip ≡ false → matches_at find rest ≡ false
+    → is_empty rest ≡ true → resume find repl limit made skip rest ≡ []
+resume-stopped-unmatched find repl limit made skip rest ok not-skipped unmatched empty =
+    resume-unfolds find repl limit made skip rest
+      ∙ walk-stopped-unmatched find repl limit made skip rest (fuel rest) ok unmatched empty
+
+pub resume-copied-skip : (find repl : List ℕ) (limit made : ℕ) (skip : Bool) (rest : List ℕ)
+    → allowed limit made ≡ true → skip ≡ true → is_empty rest ≡ false
+    → take 1 rest ++ resume find repl limit made false (drop 1 rest)
+      ≡ resume find repl limit made skip rest
+resume-copied-skip find repl limit made skip rest ok skipped nonempty =
+    ap (λ t. take 1 rest ++ t) (resume-unfolds find repl limit made false (drop 1 rest))
+      ∙ ap (λ t. take 1 rest ++ t)
+          (walk-stable (fuel rest) find repl limit made false (drop 1 rest) (fuel (drop 1 rest))
+              (omega only (fuel-suc (drop 1 rest)))
+              (omega only (length-drop 1 rest))
+            ∙ sym (walk-stable (fuel rest) find repl limit made false (drop 1 rest)
+                (steps false rest) (omega only (length-drop 1 rest))
+                (omega only (fuel-suc rest))))
+      ∙ sym (walk-copied-skip find repl limit made skip rest (steps false rest) ok skipped nonempty)
+      ∙ sym (ap (λ k. walk find repl limit made skip rest k) (fuel-suc rest))
+      ∙ sym (resume-unfolds find repl limit made skip rest)
+
+pub resume-copied-unmatched :
+    (find repl : List ℕ) (limit made : ℕ) (skip : Bool) (rest : List ℕ)
+    → allowed limit made ≡ true → skip ≡ false → matches_at find rest ≡ false
+    → is_empty rest ≡ false
+    → take 1 rest ++ resume find repl limit made false (drop 1 rest)
+      ≡ resume find repl limit made skip rest
+resume-copied-unmatched find repl limit made skip rest ok not-skipped unmatched nonempty =
+    ap (λ t. take 1 rest ++ t) (resume-unfolds find repl limit made false (drop 1 rest))
+      ∙ ap (λ t. take 1 rest ++ t)
+          (walk-stable (fuel rest) find repl limit made false (drop 1 rest) (fuel (drop 1 rest))
+              (omega only (fuel-suc (drop 1 rest)))
+              (omega only (length-drop 1 rest))
+            ∙ sym (walk-stable (fuel rest) find repl limit made false (drop 1 rest)
+                (steps false rest) (omega only (length-drop 1 rest))
+                (omega only (fuel-suc rest))))
+      ∙ sym (walk-copied-unmatched find repl limit made skip rest (steps false rest)
+          ok not-skipped unmatched nonempty)
+      ∙ sym (ap (λ k. walk find repl limit made skip rest k) (fuel-suc rest))
+      ∙ sym (resume-unfolds find repl limit made skip rest)
+
+pub resume-matched : (find repl : List ℕ) (limit made : ℕ) (skip : Bool) (rest : List ℕ)
+    → allowed limit made ≡ true → skip ≡ false → matches_at find rest ≡ true
+    → is_empty find ≡ true
+    → repl ++ resume find repl limit (suc made) true rest
+      ≡ resume find repl limit made skip rest
+resume-matched find repl limit made skip rest ok not-skipped found blank =
+    ap (λ t. repl ++ t) (resume-unfolds find repl limit (suc made) true rest)
+      ∙ ap (λ t. repl ++ t)
+          (walk-stable (fuel rest) find repl limit (suc made) true rest (fuel rest)
+              (omega only (fuel-suc rest))
+              (omega only (fuel-suc rest))
+            ∙ sym (walk-stable (fuel rest) find repl limit (suc made) true rest
+                (steps false rest) (omega only (fuel-suc rest, steps-false-suc rest))
+                (omega only (fuel-suc rest))))
+      ∙ sym (walk-matched find repl limit made skip rest (steps false rest) ok not-skipped found blank)
+      ∙ sym (ap (λ k. walk find repl limit made skip rest k) (fuel-suc rest))
+      ∙ sym (resume-unfolds find repl limit made skip rest)
+
+pub resume-dropped : (find repl : List ℕ) (limit made : ℕ) (skip : Bool) (rest : List ℕ)
+    → allowed limit made ≡ true → skip ≡ false → matches_at find rest ≡ true
+    → is_empty find ≡ false
+    → repl ++ resume find repl limit (suc made) false (drop (length find) rest)
+      ≡ resume find repl limit made skip rest
+resume-dropped find repl limit made skip rest ok not-skipped found plain =
+    ap (λ t. repl ++ t)
+        (resume-unfolds find repl limit (suc made) false (drop (length find) rest))
+      ∙ ap (λ t. repl ++ t)
+          (walk-stable (fuel rest) find repl limit (suc made) false (drop (length find) rest)
+              (fuel (drop (length find) rest))
+              (omega only (fuel-suc (drop (length find) rest)))
+              (omega only (length-drop (length find) rest))
+            ∙ sym (walk-stable (fuel rest) find repl limit (suc made) false
+                (drop (length find) rest) (steps false rest)
+                (omega only (length-drop (length find) rest))
+                (omega only (fuel-suc rest))))
+      ∙ sym (walk-dropped find repl limit made skip rest (steps false rest)
+          ok not-skipped found plain)
+      ∙ sym (ap (λ k. walk find repl limit made skip rest k) (fuel-suc rest))
+      ∙ sym (resume-unfolds find repl limit made skip rest)
+
+pub ruleset default_tactic = (auto, with_elements, walk-zero, walk-done, walk-copied, walk-ended, walk-replaced,
+    walk-empty-replaced, measure-skip, measure-copy, measure-drops, fuel-enough, resume-unfolds,
+    append-nil, append_assoc, steps-false-suc, steps-false-empty, steps-true-empty,
+    steps-true-drop, steps-false-drop, measure-drop-find, fuel-suc, is-empty-true, is-empty-false,
+    is-empty-nil, matches-nil, source-pos, walk-denied, walk-stopped-skip, walk-stopped-unmatched,
+    walk-copied-skip, walk-copied-unmatched, walk-matched, walk-dropped, steps-of-skip,
+    steps-of-unskipped, walk-stable, resume-denied, resume-stopped-skip, resume-stopped-unmatched,
+    resume-copied-skip, resume-copied-unmatched, resume-matched, resume-dropped)

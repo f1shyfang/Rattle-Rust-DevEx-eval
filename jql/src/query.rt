@@ -1,0 +1,338 @@
+#![dialect(Rust)]
+
+//! The bounded jql query language.
+//!
+//! A query is one or more paths, separated by commas, and each path is applied to the unchanged
+//! root of the document. A path is one or more steps, and a step is one of three selectors:
+//!
+//! - a quoted JSON key, decoded with the shared [`json_string`] decoder, so `"a"` and `"\u0061"`
+//!   name the same member;
+//! - a bracketed list of one or more decimal indexes, `[0,2,1]`;
+//! - a bracketed inclusive range with optional ends, `[2:0]`, `[:2]`, `[0:]` or `[:]`.
+//!
+//! Every byte that ASCII calls whitespace -- a space, a tab, an LF, an FF, a CR and a VT -- may
+//! stand around a token, so ` "x" [0] , "y" ` and `[0, 1]` read as written, and so does
+//! `"a" "b"`, which is one path of two key steps. A path has at least one step and a comma
+//! separates two paths that both have one, so `,"a"`, `"a",`, `"a",,"b"` and a lone `,` are
+//! refused. An empty query is [`QueryError::Empty`], text that holds no token at all is a syntax
+//! error, and so is an empty selector `[]`, a sign, a leading `+` and an index past `usize`.
+//!
+//! The oracle trims four of those six bytes and splits a group on its own commas, so it admits
+//! `"a",` and refuses a form feed; `README.md` records both boundaries.
+//!
+//! # Bounds
+//!
+//! Two caps keep a query's work finite, and both are checked while the query is read:
+//!
+//! - [`MAX_QUERY_BYTES`] bytes of query text, which also bounds the diagnostic that quotes it.
+//! - [`MAX_QUERY_STEPS`] steps and indices in the whole query, counted as one per key selector,
+//!   one per index of an index list, and two per range, whether or not it writes both ends. A
+//!   query of `"a"[0,2][1:3],"b"` therefore counts 1 + 2 + 2 + 1 = 6. The count is aggregate
+//!   over every path, which bounds the number of paths as well: each one costs at least one.
+//!
+//! Reading is one left-to-right pass with no backtracking: every loop consumes at least one byte
+//! or leaves, so the scan is at most [`MAX_QUERY_BYTES`] steps. A key may decode to a string
+//! longer than its spelling only through a `\u` escape of four to six bytes, so the decoded keys
+//! of one query are bounded by its text.
+//!
+//! # What is not here
+//!
+//! The oracle's other tokens have no spelling in this grammar and are refused as syntax: the
+//! multi-key selector `{"a","b"}`, the object index and range selectors `{0,1}` and `{2:0}`, the
+//! lens selector `|=`, `..`, `@`, `!`, `|>` and `<|`. `README.md` records that boundary.
+
+use crate::bounds;
+use crate::json_string;
+
+/// The largest accepted query, in bytes: 16 KiB.
+pub const MAX_QUERY_BYTES: usize = 16 * 1024;
+
+/// The largest accepted number of steps and indices in one query: 1024.
+pub const MAX_QUERY_STEPS: usize = 1024;
+
+/// One selector of a path.
+pub enum Step {
+    /// A quoted JSON key, decoded.
+    Key(String),
+    /// One decimal index, which selects the item itself.
+    Index(usize),
+    /// Several decimal indexes, which select an array of the items, in the order written.
+    Indexes(Vec<usize>),
+    /// An inclusive range with optional bounds, which always selects an array.
+    Range {
+        /// The first index, or the first one when it is absent.
+        start: Option<usize>,
+        /// The last index, or the last one of the array when it is absent.
+        end: Option<usize>,
+    },
+}
+
+/// One path: its steps, in the order they apply from the root.
+pub struct Path {
+    pub steps: Vec<Step>,
+}
+
+/// A query: its paths, in the order written.
+pub struct Query {
+    pub paths: Vec<Path>,
+}
+
+/// Why a query was refused.
+pub enum QueryError {
+    /// The query is empty.
+    Empty,
+    /// The query is longer than [`MAX_QUERY_BYTES`].
+    TooLong,
+    /// The query has more than [`MAX_QUERY_STEPS`] steps and indices.
+    TooManySteps,
+    /// The query is not in this grammar.
+    Syntax,
+}
+
+impl QueryError {
+    /// The message for a diagnostic, without its final newline.
+    ///
+    /// A syntax error quotes the whole query, which the byte cap bounds, rather than the position
+    /// at which the scan stopped: the oracle names the unread tail, and this rewrite names the
+    /// text it was given. `README.md` records that boundary.
+    pub fn message(&self, query: &str) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        match self {
+            // The numbers below are written out, so they are kept in step with the caps above.
+            QueryError::Empty => out.extend_from_slice(b"Query is empty"),
+            QueryError::TooLong => {
+                out.extend_from_slice(b"Query is longer than 16384 bytes");
+            }
+            QueryError::TooManySteps => {
+                out.extend_from_slice(b"Query has more than 1024 steps and indices");
+            }
+            QueryError::Syntax => {
+                out.extend_from_slice(b"Unable to parse input ");
+                out.extend_from_slice(query.as_bytes());
+            }
+        }
+        out
+    }
+}
+
+/// Whether a byte is ASCII whitespace, which separates the tokens of a query.
+///
+/// All six bytes that ASCII calls whitespace do: space, tab, LF, FF, CR and VT. The oracle trims
+/// only four of them, so a query it refuses for a form feed is admitted here; a test pins all six.
+fn is_space(byte: u8) -> bool {
+    byte == b' ' || byte == b'\t' || byte == b'\n' || byte == b'\x0c' || byte == b'\r' || byte == b'\x0b'
+}
+
+/// Whether a byte is an ASCII decimal digit.
+fn is_digit(byte: u8) -> bool {
+    byte >= b'0' && byte <= b'9'
+}
+
+/// The query that the text spells, or why it is not a query.
+pub fn parse(query: &str) -> Result<Query, QueryError> {
+    if query.is_empty() {
+        return Err(QueryError::Empty);
+    }
+    if query.len() > MAX_QUERY_BYTES {
+        return Err(QueryError::TooLong);
+    }
+    let mut reader = Reader { text: query, at: 0, used: 0 };
+    reader.skip_space();
+    if reader.peek().is_none() {
+        // No token at all: unlike an empty query, this is not the oracle's "Query is empty".
+        return Err(QueryError::Syntax);
+    }
+    let mut paths: Vec<Path> = Vec::new();
+    loop {
+        // A path takes at least one step, so the lone comma of `,"a"` or of `,` stops here, as do
+        // the second comma of `"a",,"b"` and the trailing one of `"a",`.
+        paths.push(reader.path()?);
+        reader.skip_space();
+        match reader.peek() {
+            None => break,
+            Some(b',') => {
+                reader.at += 1;
+                reader.skip_space();
+            }
+            Some(_) => return Err(QueryError::Syntax),
+        }
+    }
+    Ok(Query { paths: paths })
+}
+
+/// Where the scan stands in the query, and how much of the step budget it has spent.
+struct Reader<'a> {
+    text: &'a str,
+    at: usize,
+    used: usize,
+}
+
+impl<'a> Reader<'a> {
+    /// The byte at the scan, if the query has one.
+    fn peek(&self) -> Option<u8> {
+        match self.text.as_bytes().get(self.at) {
+            Some(&byte) => Some(byte),
+            None => None,
+        }
+    }
+
+    /// Skips the ASCII whitespace around a token.
+    fn skip_space(&mut self) {
+        loop {
+            match self.peek() {
+                Some(byte) if is_space(byte) => self.at += 1,
+                _ => return,
+            }
+        }
+    }
+
+    /// Takes the byte that has to be `expected`.
+    fn expect(&mut self, expected: u8) -> Result<(), QueryError> {
+        match self.peek() {
+            Some(byte) if byte == expected => {
+                self.at += 1;
+                Ok(())
+            }
+            _ => Err(QueryError::Syntax),
+        }
+    }
+
+    /// Charges `count` steps and indices, refusing more than [`MAX_QUERY_STEPS`] in all.
+    ///
+    /// `bounds::steps_fit` says whether the whole budget still holds, and `bounds::spent` gives the
+    /// total after it, so the scan can neither pass the cap nor wrap.
+    fn charge(&mut self, count: usize) -> Result<(), QueryError> {
+        if !bounds::steps_fit(self.used, count) {
+            return Err(QueryError::TooManySteps);
+        }
+        self.used = bounds::spent(self.used, count);
+        Ok(())
+    }
+
+    /// One path: its steps, which take at least one.
+    fn path(&mut self) -> Result<Path, QueryError> {
+        let mut steps: Vec<Step> = Vec::new();
+        loop {
+            self.skip_space();
+            let step = match self.peek() {
+                Some(b'"') => {
+                    let (key, end) = match json_string::decode(self.text, self.at) {
+                        Ok(decoded) => decoded,
+                        Err(_) => return Err(QueryError::Syntax),
+                    };
+                    self.at = end;
+                    self.charge(1)?;
+                    Step::Key(key)
+                }
+                Some(b'[') => self.bracket()?,
+                _ => break,
+            };
+            steps.push(step);
+        }
+        if steps.is_empty() {
+            return Err(QueryError::Syntax);
+        }
+        Ok(Path { steps: steps })
+    }
+
+    /// One bracketed selector, whose opening bracket stands at the scan.
+    fn bracket(&mut self) -> Result<Step, QueryError> {
+        self.at += 1;
+        self.skip_space();
+        let step = match self.peek() {
+            // `[]` selects nothing, which is not a selector.
+            Some(b']') => return Err(QueryError::Syntax),
+            Some(b':') => {
+                self.at += 1;
+                self.skip_space();
+                let end = self.maybe_index()?;
+                self.skip_space();
+                self.expect(b']')?;
+                self.charge(2)?;
+                Step::Range { start: None, end: end }
+            }
+            Some(first) if is_digit(first) => {
+                let start = self.index()?;
+                self.skip_space();
+                match self.peek() {
+                    Some(b']') => {
+                        self.at += 1;
+                        self.charge(1)?;
+                        Step::Index(start)
+                    }
+                    Some(b',') => {
+                        // Each index is charged before the vector that holds it grows.
+                        self.charge(1)?;
+                        let mut indexes: Vec<usize> = Vec::new();
+                        indexes.push(start);
+                        loop {
+                            self.at += 1;
+                            self.skip_space();
+                            match self.peek() {
+                                Some(byte) if is_digit(byte) => {}
+                                _ => return Err(QueryError::Syntax),
+                            }
+                            self.charge(1)?;
+                            indexes.push(self.index()?);
+                            self.skip_space();
+                            match self.peek() {
+                                Some(b',') => {}
+                                Some(b']') => {
+                                    self.at += 1;
+                                    break;
+                                }
+                                _ => return Err(QueryError::Syntax),
+                            }
+                        }
+                        Step::Indexes(indexes)
+                    }
+                    Some(b':') => {
+                        self.at += 1;
+                        self.skip_space();
+                        let end = self.maybe_index()?;
+                        self.skip_space();
+                        self.expect(b']')?;
+                        self.charge(2)?;
+                        Step::Range { start: Some(start), end: end }
+                    }
+                    _ => return Err(QueryError::Syntax),
+                }
+            }
+            _ => return Err(QueryError::Syntax),
+        };
+        Ok(step)
+    }
+
+    /// The index at the scan, when there is one.
+    fn maybe_index(&mut self) -> Result<Option<usize>, QueryError> {
+        match self.peek() {
+            Some(byte) if is_digit(byte) => match self.index() {
+                Ok(index) => Ok(Some(index)),
+                Err(error) => Err(error),
+            },
+            _ => Ok(None),
+        }
+    }
+
+    /// A decimal index, which may not overflow `usize`.
+    fn index(&mut self) -> Result<usize, QueryError> {
+        let mut value: usize = 0;
+        let mut digits = 0;
+        while let Some(byte) = self.peek() {
+            if !is_digit(byte) {
+                break;
+            }
+            let digit = (byte - b'0') as usize;
+            value = match value.checked_mul(10).and_then(|value| value.checked_add(digit)) {
+                Some(value) => value,
+                None => return Err(QueryError::Syntax),
+            };
+            self.at += 1;
+            digits += 1;
+        }
+        if digits == 0 {
+            return Err(QueryError::Syntax);
+        }
+        Ok(value)
+    }
+}

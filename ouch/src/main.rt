@@ -1,0 +1,65 @@
+#![targets("x86_64-linux")]
+
+//! `ouch`: an archive compressor and decompressor, in Rattle.
+//!
+//! Stage 3 is tar inside gzip, and the crate is layered so each layer says one thing:
+//!
+//! - `tar` is the format: one deterministic POSIX ustar writer, and one reader that checks every
+//!   byte it reads, for ustar's names and prefixes and for GNU's short ones. Its cursor and padding
+//!   are the model in `specs/Tar.antt`, proved in `proofs/Tar.antt`.
+//! - `manifest` is the paths one archive holds, in the two orders that matter: the order that they
+//!   are made in, which extraction follows, and the order of their headers, which listing shows. An
+//!   implied directory is materialized here and counted here.
+//! - `limits` is the five bounds; `errors` is the three kinds of failure, which the status of a
+//!   command follows.
+//! - `files` is the Linux primitives, one wrapper for each call, every one of them naming one entry
+//!   inside an open directory and no symbolic link; `paths` is a caller's own paths over them, and
+//!   `stage` is the one exclusive staging name that both directions use.
+//! - `pack` and `unpack` are the three commands: collect and write, or validate and materialize,
+//!   each publishing with one `RENAME_NOREPLACE` from its own staging name.
+//! - `cli` is the command line around them; `codec` is stage 1's wrapper over the verified zlib;
+//!   `gzip` is RFC 1952's framing around it, with `crc32` for its trailer and its header's CRC16,
+//!   and its bound and framing are the model in `specs/Gzip.antt`, proved in `proofs/Gzip.antt`.
+//!
+//! The crate root is plain Rattle, so `main` says that it does IO; every other module is in the
+//! Rust dialect, where the build proves its safety. The contracts that state something are
+//! `files::Terminated::as_linux`'s (`specs/`, `proofs/`), the `is_string` requirement every call
+//! there carries, tar's four layout functions and gzip's bound; `codec`'s two bounds are the zlib
+//! implementation's own. `tests` holds the cases: the two synthetic raw DEFLATE round trips, one
+//! text payload and one binary payload. `proofs/` maps every theorem to the function or model it is
+//! about.
+
+mod cli;
+
+mod codec;
+
+mod crc32;
+
+mod errors;
+
+mod files;
+
+mod gzip;
+
+mod limits;
+
+mod manifest;
+
+mod pack;
+
+mod paths;
+
+mod stage;
+
+mod tar;
+
+mod unpack;
+
+#[cfg(test)]
+mod tests;
+
+/// Runs the command line: status 0 for success, 1 for a failure, 2 for a misuse.
+#[unconfined]
+fn main() -> u8 {
+    cli::run()
+}

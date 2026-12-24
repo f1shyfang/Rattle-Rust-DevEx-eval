@@ -1,0 +1,325 @@
+#![dialect(Rust)]
+
+//! The JSON string codec, shared by the reader and the renderer.
+//!
+//! A JSON string is the text between two quotes. The reader needs two things from it, and this
+//! module gives both from one scanner, so the pass that admits a document and the pass that builds
+//! it can never disagree about what a string is:
+//!
+//! - [`validate`] checks a string and keeps nothing.
+//! - [`decode`] checks it and builds the text that its escapes stand for.
+//!
+//! The scanner refuses a raw byte below `0x20`, because JSON spells those with an escape. It
+//! decodes all eight escapes: `\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t` and `\uXXXX`. A
+//! `\uXXXX` that names half of a UTF-16 pair needs its other half, so a lone surrogate is refused,
+//! and the pair is combined into one code point. Decoded text is kept exactly as it decoded:
+//! nothing here normalizes, folds or re-encodes it, so a composed `é` and a `e` with a combining
+//! accent stay different strings.
+//!
+//! The other direction is [`escaped_len`] and [`push_escaped`]. They escape the same way that the
+//! reference implementation does: the two quote-level characters, the five short forms, and
+//! `\u00xx` in lower-case hexadecimal for the other control bytes. Everything else, including
+//! `0x7f` and every non-ASCII character, is written as it stands.
+
+use crate::bounds;
+
+/// Why a JSON string was refused.
+#[derive(Debug)]
+pub enum TextError {
+    /// The closing quote never came.
+    Unterminated,
+    /// A raw byte below `0x20` stood between the quotes.
+    ControlByte,
+    /// A backslash was followed by something that JSON does not name.
+    UnknownEscape,
+    /// A `\u` escape did not have four hexadecimal digits after it.
+    ShortUnicode,
+    /// A `\u` escape named a code point that text cannot hold.
+    BadCodePoint,
+    /// A UTF-16 surrogate without its partner.
+    LoneSurrogate,
+    /// Bytes that are not UTF-8.
+    BadText,
+}
+
+impl TextError {
+    /// The reason in words, for a diagnostic or a test.
+    pub fn reason(self) -> &'static str {
+        match self {
+            TextError::Unterminated => "a string that never closes",
+            TextError::ControlByte => "a raw control byte in a string",
+            TextError::UnknownEscape => "a backslash that names no escape",
+            TextError::ShortUnicode => "a \\u escape without four digits",
+            TextError::BadCodePoint => "a \\u escape past the last code point",
+            TextError::LoneSurrogate => "an unpaired UTF-16 surrogate",
+            TextError::BadText => "bytes that are not UTF-8",
+        }
+    }
+}
+
+const QUOTE: u8 = b'"';
+const BACKSLASH: u8 = b'\\';
+
+/// Where a scan writes the text that it decodes.
+trait Sink {
+    fn push_text(&mut self, text: &str);
+    fn push_char(&mut self, character: char);
+}
+
+/// The sink of a scan that only validates.
+struct Nowhere;
+
+impl Sink for Nowhere {
+    fn push_text(&mut self, _: &str) {}
+
+    fn push_char(&mut self, _: char) {}
+}
+
+impl Sink for String {
+    fn push_text(&mut self, text: &str) {
+        self.push_str(text);
+    }
+
+    fn push_char(&mut self, character: char) {
+        self.push(character);
+    }
+}
+
+/// The index just past the string whose opening quote stands at `start`.
+pub fn validate(text: &str, start: usize) -> Result<usize, TextError> {
+    scan(text, start, &mut Nowhere)
+}
+
+/// The text that the string at `start` stands for, and the index just past it.
+pub fn decode(text: &str, start: usize) -> Result<(String, usize), TextError> {
+    let mut out = String::new();
+    let end = scan(text, start, &mut out)?;
+    Ok((out, end))
+}
+
+/// Walks the string at `start`, writing what it decodes into `sink`.
+fn scan<S: Sink>(text: &str, start: usize, sink: &mut S) -> Result<usize, TextError> {
+    let bytes = text.as_bytes();
+    if bytes.get(start) != Some(&QUOTE) {
+        return Err(TextError::Unterminated);
+    }
+    let mut at = start + 1;
+    loop {
+        let before = at;
+        match bytes.get(at) {
+            None => return Err(TextError::Unterminated),
+            Some(&byte) => {
+                if byte == QUOTE {
+                    return Ok(at + 1);
+                } else if byte == BACKSLASH {
+                    at = escape(text, at, sink)?;
+                } else if byte < 0x20 {
+                    return Err(TextError::ControlByte);
+                } else if byte < 0x80 {
+                    sink.push_char(byte as char);
+                    at += 1;
+                } else {
+                    let width = width_at(bytes, at)?;
+                    sink.push_text(&text[at..at + width]);
+                    at += width;
+                }
+            }
+        }
+        if at <= before {
+            return Err(TextError::BadText);
+        }
+    }
+}
+
+/// Walks the escape whose backslash stands at `at`.
+fn escape<S: Sink>(text: &str, at: usize, sink: &mut S) -> Result<usize, TextError> {
+    let bytes = text.as_bytes();
+    let code = match bytes.get(at + 1) {
+        Some(&code) => code,
+        None => return Err(TextError::Unterminated),
+    };
+    match code {
+        b'"' => {
+            sink.push_char('"');
+            Ok(at + 2)
+        }
+        b'\\' => {
+            sink.push_char('\\');
+            Ok(at + 2)
+        }
+        b'/' => {
+            sink.push_char('/');
+            Ok(at + 2)
+        }
+        b'b' => {
+            sink.push_char('\u{8}');
+            Ok(at + 2)
+        }
+        b'f' => {
+            sink.push_char('\u{c}');
+            Ok(at + 2)
+        }
+        b'n' => {
+            sink.push_char('\n');
+            Ok(at + 2)
+        }
+        b'r' => {
+            sink.push_char('\r');
+            Ok(at + 2)
+        }
+        b't' => {
+            sink.push_char('\t');
+            Ok(at + 2)
+        }
+        b'u' => unicode(text, at, sink),
+        _ => Err(TextError::UnknownEscape),
+    }
+}
+
+/// Walks the `\u` escape whose backslash stands at `at`, and its partner if it has one.
+fn unicode<S: Sink>(text: &str, at: usize, sink: &mut S) -> Result<usize, TextError> {
+    let high = unit(text, at + 2)?;
+    if high >= 0xD800 && high <= 0xDBFF {
+        let bytes = text.as_bytes();
+        if bytes.get(at + 6) != Some(&BACKSLASH) || bytes.get(at + 7) != Some(&b'u') {
+            return Err(TextError::LoneSurrogate);
+        }
+        let low = unit(text, at + 8)?;
+        if low < 0xDC00 || low > 0xDFFF {
+            return Err(TextError::LoneSurrogate);
+        }
+        let point = match bounds::joined(high, low) {
+            Some(point) => point,
+            None => return Err(TextError::LoneSurrogate),
+        };
+        match char::from_u32(point) {
+            Some(character) => {
+                sink.push_char(character);
+                Ok(at + 12)
+            }
+            None => Err(TextError::BadCodePoint),
+        }
+    } else if high >= 0xDC00 && high <= 0xDFFF {
+        Err(TextError::LoneSurrogate)
+    } else {
+        match char::from_u32(high) {
+            Some(character) => {
+                sink.push_char(character);
+                Ok(at + 6)
+            }
+            None => Err(TextError::BadCodePoint),
+        }
+    }
+}
+
+/// The four hexadecimal digits at `at`, as the code unit they spell.
+fn unit(text: &str, at: usize) -> Result<u32, TextError> {
+    let bytes = text.as_bytes();
+    let mut value = 0;
+    let mut index = 0;
+    while index < 4 {
+        let digit = match bytes.get(at + index) {
+            Some(&byte) => byte,
+            None => return Err(TextError::ShortUnicode),
+        };
+        match hex_value(digit) {
+            Some(digit) => value = value * 16 + digit,
+            None => return Err(TextError::ShortUnicode),
+        }
+        index += 1;
+    }
+    Ok(value)
+}
+
+/// What one hexadecimal digit stands for.
+fn hex_value(byte: u8) -> Option<u32> {
+    match byte {
+        b'0'..=b'9' => Some((byte - b'0') as u32),
+        b'a'..=b'f' => Some((byte - b'a') as u32 + 10),
+        b'A'..=b'F' => Some((byte - b'A') as u32 + 10),
+        _ => None,
+    }
+}
+
+/// The letter that one hexadecimal digit is written with.
+fn hex_digit(value: u32) -> char {
+    match value {
+        0..=9 => (b'0' + value as u8) as char,
+        _ => (b'a' + (value as u8 - 10)) as char,
+    }
+}
+
+/// How many bytes of UTF-8 the character at `at` takes, checking what follows it.
+///
+/// A buffer that reached the reader has already been checked as UTF-8, so this only guards the
+/// codec when something else calls it.
+fn width_at(bytes: &[u8], at: usize) -> Result<usize, TextError> {
+    let lead = match bytes.get(at) {
+        Some(&lead) => lead,
+        None => return Err(TextError::BadText),
+    };
+    let width = if lead >= 0xC2 && lead <= 0xDF {
+        2
+    } else if lead >= 0xE0 && lead <= 0xEF {
+        3
+    } else if lead >= 0xF0 && lead <= 0xF4 {
+        4
+    } else {
+        return Err(TextError::BadText);
+    };
+    let mut index = 1;
+    while index < width {
+        match bytes.get(at + index) {
+            Some(&byte) if byte >= 0x80 && byte <= 0xBF => {}
+            _ => return Err(TextError::BadText),
+        }
+        index += 1;
+    }
+    Ok(width)
+}
+
+/// The bytes that [`push_escaped`] writes for `text`, leaving out the quotes.
+pub fn escaped_len(text: &str) -> usize {
+    let mut total = 0;
+    for character in text.chars() {
+        total += escaped_width(character);
+    }
+    total
+}
+
+/// Appends `text` escaped, ready to stand between two quotes.
+pub fn push_escaped(text: &str, out: &mut String) {
+    for character in text.chars() {
+        match character {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            character if (character as u32) < 0x20 => {
+                let point = character as u32;
+                out.push_str("\\u00");
+                out.push(hex_digit(point >> 4));
+                out.push(hex_digit(point & 0xF));
+            }
+            character => out.push(character),
+        }
+    }
+}
+
+/// How many bytes one character takes once escaped.
+fn escaped_width(character: char) -> usize {
+    match character {
+        '"' => 2,
+        '\\' => 2,
+        '\u{8}' => 2,
+        '\u{c}' => 2,
+        '\n' => 2,
+        '\r' => 2,
+        '\t' => 2,
+        character if (character as u32) < 0x20 => 6,
+        character => character.len_utf8(),
+    }
+}

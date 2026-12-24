@@ -1,0 +1,231 @@
+-- The decoder's model: what each byte does in each state.
+--
+-- The reader makes no transition of its own. `caps.decoder_state` and `caps.decoder_action` answer
+-- what this module says, and the reader applies it, so the state machine the binary runs is the one
+-- these two definitions name.
+--
+-- A state is a number, and so is an action, because both restate a `u8` of the code. The byte is a
+-- `ℕ` for the same reason.
+--
+-- Four definitions here are the model's own, not the reader's: `settle` and `settle_act` resolve a
+-- replay in the same step, and `end_state` and `trace` fold that transition over a chunk of bytes.
+-- The reader takes one `step` at a time and reads a replayed byte again, so the lemmas about those
+-- folds (`proofs/Model.antt`) are statements about this model, not about the transport.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌-◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌||◌, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+
+-- ---- The states
+
+-- No byte of a record has been read: an empty line here is skipped.
+abbrev pub start : ℕ
+start = 0
+
+-- A field has begun and holds nothing: a delimiter, the terminator or a quote may follow.
+abbrev pub field : ℕ
+field = 1
+
+-- Inside an unquoted field.
+abbrev pub unquoted : ℕ
+unquoted = 2
+
+-- Inside a quoted field.
+abbrev pub quoted : ℕ
+quoted = 3
+
+-- After a quoted field's closing quote.
+abbrev pub postquote : ℕ
+postquote = 4
+
+-- A CR outside quotes: the LF after it is a line end, and any other byte is read again from the
+-- start of a record. One state serves a CR that ends a record and a CR that begins an empty line,
+-- since the two continue in exactly the same way.
+abbrev pub pending_cr : ℕ
+pending_cr = 5
+
+-- ---- The actions
+
+abbrev pub none : ℕ
+none = 0
+
+abbrev pub append : ℕ
+append = 1
+
+abbrev pub separate : ℕ
+separate = 2
+
+abbrev pub end_record : ℕ
+end_record = 3
+
+abbrev pub end_record_cr : ℕ
+end_record_cr = 4
+
+abbrev pub quote_open : ℕ
+quote_open = 5
+
+abbrev pub quote_close : ℕ
+quote_close = 6
+
+abbrev pub quote_double : ℕ
+quote_double = 7
+
+abbrev pub skip_line : ℕ
+skip_line = 8
+
+abbrev pub replay : ℕ
+replay = 9
+
+abbrev pub error_quote : ℕ
+error_quote = 10
+
+abbrev pub error_text : ℕ
+error_text = 11
+
+-- ---- The bytes that mean something
+
+abbrev pub is_lf : ℕ → Bool
+is_lf byte = eqb byte 0x0a
+
+abbrev pub is_cr : ℕ → Bool
+is_cr byte = eqb byte 0x0d
+
+abbrev pub is_quote : ℕ → Bool
+is_quote byte = eqb byte 0x22
+
+abbrev pub is_sep : (delimiter byte : ℕ) → Bool
+is_sep delimiter byte = eqb byte delimiter
+
+-- ---- The next state
+
+abbrev pub step : (state byte delimiter : ℕ) → ℕ
+step state byte delimiter =
+    cond (eqb state 0)
+      (cond (is_sep delimiter byte) 1
+        (cond (is_lf byte) 0
+          (cond (is_cr byte) 5
+            (cond (is_quote byte) 3 2))))
+    (cond (eqb state 1)
+      (cond (is_sep delimiter byte) 1
+        (cond (is_lf byte) 0
+          (cond (is_cr byte) 5
+            (cond (is_quote byte) 3 2))))
+    (cond (eqb state 2)
+      (cond (is_sep delimiter byte) 1
+        (cond (is_lf byte) 0
+          (cond (is_cr byte) 5 2)))
+    (cond (eqb state 3)
+      (cond (is_quote byte) 4 3)
+    (cond (eqb state 4)
+      (cond (is_quote byte) 3
+        (cond (is_sep delimiter byte) 1
+          (cond (is_lf byte) 0
+            (cond (is_cr byte) 5 4))))
+    (cond (eqb state 5) 0
+    0)))))
+
+-- ---- The action a byte takes
+
+abbrev pub act : (state byte delimiter : ℕ) → ℕ
+act state byte delimiter =
+    cond (eqb state 0)
+      (cond (is_sep delimiter byte) 2
+        (cond (is_lf byte) 8
+          (cond (is_cr byte) 0
+            (cond (is_quote byte) 5 1))))
+    (cond (eqb state 1)
+      (cond (is_sep delimiter byte) 2
+        (cond (is_lf byte) 3
+          (cond (is_cr byte) 4
+            (cond (is_quote byte) 5 1))))
+    (cond (eqb state 2)
+      (cond (is_sep delimiter byte) 2
+        (cond (is_lf byte) 3
+          (cond (is_cr byte) 4
+            (cond (is_quote byte) 10 1))))
+    (cond (eqb state 3)
+      (cond (is_quote byte) 6 1)
+    (cond (eqb state 4)
+      (cond (is_quote byte) 7
+        (cond (is_sep delimiter byte) 2
+          (cond (is_lf byte) 3
+            (cond (is_cr byte) 4 11))))
+    (cond (eqb state 5)
+      (cond (is_lf byte) 8 9)
+    0)))))
+
+-- ---- The effective transition: one byte, one step, with the replay resolved
+
+-- Whether the byte is read again once the state it reaches has been taken: only a byte that follows
+-- a CR outside quotes does that, and it is read again from the start of a record.
+abbrev pub replays : (state byte delimiter : ℕ) → Bool
+replays state byte delimiter = eqb (act state byte delimiter) replay
+
+-- The state that `byte` leads to, with the replay taken: a replayed byte is read again from the
+-- state it reached, and the state that second step reaches is the one that stands.
+abbrev pub settle : (state byte delimiter : ℕ) → ℕ
+settle state byte delimiter =
+    cond (replays state byte delimiter)
+      (step (step state byte delimiter) byte delimiter)
+      (step state byte delimiter)
+
+-- What `byte` does to the record, with the replay taken: a replay is not a record effect, so the
+-- action that stands is the one the byte takes in the state it is read again in.
+abbrev pub settle_act : (state byte delimiter : ℕ) → ℕ
+settle_act state byte delimiter =
+    cond (replays state byte delimiter)
+      (act (step state byte delimiter) byte delimiter)
+      (act state byte delimiter)
+
+-- ---- A chunk of bytes: the state it ends in, and the actions it takes
+
+-- The state after a whole chunk, one resolved byte at a time.
+abbrev pub end_state : (state delimiter : ℕ) → List ℕ → ℕ
+end_state state delimiter [] = state
+end_state state delimiter (byte ∷ rest) = end_state (settle state byte delimiter) delimiter rest
+
+-- The actions a whole chunk takes on records, in order.
+abbrev pub trace : (state delimiter : ℕ) → List ℕ → List ℕ
+trace state delimiter [] = []
+trace state delimiter (byte ∷ rest) =
+    settle_act state byte delimiter ∷ trace (settle state byte delimiter) delimiter rest
+
+-- ---- The codec
+
+-- The bytes that make a field be written inside quotes: the output's delimiter, its quote, and
+-- both line ends.
+abbrev pub needs_quote : ℕ → Bool
+needs_quote byte =
+    eqb byte 0x2c || eqb byte 0x22 || eqb byte 0x0a || eqb byte 0x0d
+
+-- One field byte as it stands inside quotes: a quote becomes the two that are written for it, and
+-- anything else is itself.
+abbrev pub doubled : ℕ → List ℕ
+doubled byte = cond (is_quote byte) [ 0x22, 0x22 ] [ byte ]
+
+-- The bytes between a written field's quotes: a fold of `doubled` over the field's bytes, in order.
+-- A fold is what makes the codec a monoid: `escaped (xs ++ ys)` is `escaped xs ++ escaped ys`, so a
+-- field can be written in pieces (`proofs/Model.antt` proves it).
+abbrev pub escaped : List ℕ → List ℕ
+escaped [] = []
+escaped (byte ∷ rest) = doubled byte ++ escaped rest
+
+-- The bytes of a quoted field as it is written, quotes included.
+abbrev pub quoted_body : List ℕ → List ℕ
+quoted_body field = 0x22 ∷ (escaped field ++ [ 0x22 ])
+
+-- Reading the inside of a quoted field, one byte at a time: `pending` says the byte before was the
+-- first of a doubled quote, so this one is the second and the field holds one quote. This is the
+-- writer's inverse; the stream it reads has every quote of a field doubled, which is why the second
+-- byte of a pair is the quote the field holds.
+abbrev pub read_from : (pending : Bool) → List ℕ → List ℕ
+read_from _ [] = []
+read_from true (byte ∷ rest) =
+    cond (is_quote byte) (0x22 ∷ read_from false rest) (byte ∷ read_from false rest)
+read_from false (byte ∷ rest) =
+    cond (is_quote byte) (read_from true rest) (byte ∷ read_from false rest)
+
+-- What a quoted field's inside reads as: the bytes that were written for it.
+abbrev pub unescaped : List ℕ → List ℕ
+unescaped bytes = read_from false bytes

@@ -1,0 +1,396 @@
+//! The caps, the checked counters and the decoder's transitions that the reader, the writer, the
+//! selector, the slice and the commands share.
+//!
+//! Each helper states one fact, and the module that calls it relies on that fact rather than on an
+//! unchecked step of its own:
+//!
+//! | Calls | Facts |
+//! |---|---|
+//! | `admits_byte`, `byte_grew`, `admits_field`, `field_grew` | a record's byte and field caps, charged one at a time |
+//! | `decoder_state`, `decoder_action` | the state machine, which is `specs.Csv`'s |
+//! | `needs_quote`, `fits` | the writer's quoting and its rendered-record budget |
+//! | `admits_entry`, `entry_grew`, `position_ok`, `within` | the selection's entries and positions |
+//! | `ordered`, `stop_of`, `member` | the slice's range, its half-open membership and its overflow |
+//! | `span_within`, `span_low`, `span_high`, `span_count`, `span_down`, `span_up` | a record's field spans and a reversed or natural span of columns |
+//! | `grew_by` | one checked count, for a byte offset, a record number or a record index |
+//!
+//! `bazel build //:qsv` proves every one of these contracts and the calls that use them. The module
+//! is plain Rattle, so its functions are total: none can panic, and each contract says what it
+//! returns. `specs/` holds the definitions the contracts name and `proofs/` the lemmas.
+
+
+/// The most bytes one input record may hold: 8 MiB.
+///
+/// The record's terminator -- an LF, or a CRLF, or a lone CR -- is not charged, while a CR that a
+/// quoted field holds is data and is. The cap counts the input bytes of the fields as they are
+/// written, quoting included, so a field of doubled quotes is charged for every one of them.
+pub const MAX_RECORD_BYTES: usize = 8388608;
+
+/// The most fields one record may hold: 4096. A field may be empty and still counts.
+pub const MAX_FIELDS: usize = 4096;
+
+/// The longest accepted selection text: 16 KiB.
+pub const MAX_SELECTOR_BYTES: usize = 16384;
+
+/// The most column entries one selection may project to: 4096.
+pub const MAX_PROJECTED: usize = 4096;
+
+/// The most bytes one rendered record may hold, quoting, separators and the LF included: 32 MiB.
+pub const MAX_RENDER_RECORD: usize = 33554432;
+
+/// No byte of a record has been read yet.
+pub const START: u8 = 0;
+
+/// A field has begun and holds nothing.
+pub const FIELD: u8 = 1;
+
+/// Inside an unquoted field.
+pub const UNQUOTED: u8 = 2;
+
+/// Inside a quoted field.
+pub const QUOTED: u8 = 3;
+
+/// After a quoted field's closing quote.
+pub const POSTQUOTE: u8 = 4;
+
+/// A CR outside quotes: the LF after it ends the line, and any other byte begins a record.
+pub const PENDING_CR: u8 = 5;
+
+/// Nothing happens to the current field.
+pub const NONE: u8 = 0;
+
+/// The byte is part of the field.
+pub const APPEND: u8 = 1;
+
+/// The byte ends the field and the next one begins.
+pub const SEPARATE: u8 = 2;
+
+/// The byte ends the field, and the record ends at an LF.
+pub const END_RECORD: u8 = 3;
+
+/// The byte ends the field, and the record ends at a CR.
+pub const END_RECORD_CR: u8 = 4;
+
+/// The byte opens a quoted field.
+pub const QUOTE_OPEN: u8 = 5;
+
+/// The byte closes a quoted field.
+pub const QUOTE_CLOSE: u8 = 6;
+
+/// The byte is the second of a doubled quote, so one quote is part of the field.
+pub const QUOTE_DOUBLE: u8 = 7;
+
+/// The byte ends an empty physical line.
+pub const SKIP_LINE: u8 = 8;
+
+/// The byte is not consumed yet: the next state reads it again.
+pub const REPLAY: u8 = 9;
+
+/// A quote inside unquoted data, which this rewrite refuses.
+pub const ERROR_QUOTE: u8 = 10;
+
+/// Text after a closing quote, which this rewrite refuses.
+pub const ERROR_TEXT: u8 = 11;
+
+/// Whether a record that already holds `len` bytes may hold one more.
+#[total]
+pub fn admits_byte(len: usize) -> bool
+    ensures { result ≡ specs.admits_byte len }
+{
+    len < MAX_RECORD_BYTES
+}
+
+/// The byte total after one more byte, which the caller has admitted.
+#[total]
+pub fn byte_grew(len: usize) -> usize
+    requires { len < specs.max_record_bytes }
+    ensures { result ≡ len + 1 × result ≤ specs.max_record_bytes }
+{
+    len + 1
+}
+
+/// Whether a record that already holds `count` fields may hold one more.
+#[total]
+pub fn admits_field(count: usize) -> bool
+    ensures { result ≡ specs.admits_field count }
+{
+    count < MAX_FIELDS
+}
+
+/// The field total after one more field, which the caller has admitted.
+#[total]
+pub fn field_grew(count: usize) -> usize
+    requires { count < specs.max_fields }
+    ensures { result ≡ count + 1 × result ≤ specs.max_fields }
+{
+    count + 1
+}
+
+/// Whether a selection that already holds `made` entries may hold one more.
+#[total]
+pub fn admits_entry(made: usize) -> bool
+    ensures { result ≡ specs.admits_entry made }
+{
+    made < MAX_PROJECTED
+}
+
+/// The projected-entry total after one more entry, which the caller has admitted.
+#[total]
+pub fn entry_grew(made: usize) -> usize
+    requires { made < specs.max_projected }
+    ensures { result ≡ made + 1 × result ≤ specs.max_projected }
+{
+    made + 1
+}
+
+/// Whether `need` more bytes still fit a record that holds `held` of its `limit`.
+#[total]
+pub fn fits(held: usize, need: usize, limit: usize) -> bool
+    ensures { result ≡ leb (held + need) limit }
+{
+    match held.checked_add(need) {
+        Some(total) => total <= limit,
+        None => false,
+    }
+}
+
+/// Whether a byte must be written inside quotes, which is what the writer asks of every byte.
+#[total]
+pub fn needs_quote(byte: u8) -> bool
+    ensures { result ≡ specs.needs_quote byte }
+{
+    byte == b',' || byte == b'"' || byte == b'\n' || byte == b'\r'
+}
+
+/// The state that `byte` leads to, in `state`, with `delimiter` separating fields.
+#[total]
+pub fn decoder_state(state: u8, byte: u8, delimiter: u8) -> u8
+    ensures { result ≡ specs.step state byte delimiter }
+{
+    if state == START {
+        if byte == delimiter {
+            FIELD
+        } else if byte == b'\n' {
+            START
+        } else if byte == b'\r' {
+            PENDING_CR
+        } else if byte == b'"' {
+            QUOTED
+        } else {
+            UNQUOTED
+        }
+    } else if state == FIELD {
+        if byte == delimiter {
+            FIELD
+        } else if byte == b'\n' {
+            START
+        } else if byte == b'\r' {
+            PENDING_CR
+        } else if byte == b'"' {
+            QUOTED
+        } else {
+            UNQUOTED
+        }
+    } else if state == UNQUOTED {
+        if byte == delimiter {
+            FIELD
+        } else if byte == b'\n' {
+            START
+        } else if byte == b'\r' {
+            PENDING_CR
+        } else {
+            UNQUOTED
+        }
+    } else if state == QUOTED {
+        if byte == b'"' { POSTQUOTE } else { QUOTED }
+    } else if state == POSTQUOTE {
+        if byte == b'"' {
+            QUOTED
+        } else if byte == delimiter {
+            FIELD
+        } else if byte == b'\n' {
+            START
+        } else if byte == b'\r' {
+            PENDING_CR
+        } else {
+            POSTQUOTE
+        }
+    } else {
+        START
+    }
+}
+
+/// What `byte` does to the record, in `state`, with `delimiter` separating fields.
+#[total]
+pub fn decoder_action(state: u8, byte: u8, delimiter: u8) -> u8
+    ensures { result ≡ specs.act state byte delimiter }
+{
+    if state == START {
+        if byte == delimiter {
+            SEPARATE
+        } else if byte == b'\n' {
+            SKIP_LINE
+        } else if byte == b'\r' {
+            NONE
+        } else if byte == b'"' {
+            QUOTE_OPEN
+        } else {
+            APPEND
+        }
+    } else if state == FIELD {
+        if byte == delimiter {
+            SEPARATE
+        } else if byte == b'\n' {
+            END_RECORD
+        } else if byte == b'\r' {
+            END_RECORD_CR
+        } else if byte == b'"' {
+            QUOTE_OPEN
+        } else {
+            APPEND
+        }
+    } else if state == UNQUOTED {
+        if byte == delimiter {
+            SEPARATE
+        } else if byte == b'\n' {
+            END_RECORD
+        } else if byte == b'\r' {
+            END_RECORD_CR
+        } else if byte == b'"' {
+            ERROR_QUOTE
+        } else {
+            APPEND
+        }
+    } else if state == QUOTED {
+        if byte == b'"' { QUOTE_CLOSE } else { APPEND }
+    } else if state == POSTQUOTE {
+        if byte == b'"' {
+            QUOTE_DOUBLE
+        } else if byte == delimiter {
+            SEPARATE
+        } else if byte == b'\n' {
+            END_RECORD
+        } else if byte == b'\r' {
+            END_RECORD_CR
+        } else {
+            ERROR_TEXT
+        }
+    } else if state == PENDING_CR {
+        // The LF completes the line; anything else is read again from the start of a record.
+        if byte == b'\n' { SKIP_LINE } else { REPLAY }
+    } else {
+        NONE
+    }
+}
+
+/// Whether `index` names an entry of a sequence that holds `count` of them.
+#[total]
+pub fn within(index: usize, count: usize) -> bool
+    ensures { result ≡ specs.within index count }
+{
+    index < count
+}
+
+/// Whether a one-based position names a column of a record that holds `count` of them.
+#[total]
+pub fn position_ok(position: usize, count: usize) -> bool
+    ensures { result ≡ specs.within_one_based position count }
+{
+    0 < position && position <= count
+}
+
+/// Whether a range's end is at or after its start.
+#[total]
+pub fn ordered(start: usize, end: usize) -> bool
+    ensures { result ≡ specs.ordered start end }
+{
+    start <= end
+}
+
+/// The end of a slice that starts at `start` and is `len` records long.
+///
+/// `None` when `start + len` leaves the number type; the slice refuses that rather than wrapping.
+#[total]
+pub fn stop_of(start: usize, len: usize) -> Option<usize>
+    ensures {
+        (stop : ℕ) → result ≡ Some stop → stop ≡ specs.stop_of start len
+    }
+{
+    start.checked_add(len)
+}
+
+/// `value` after `add` more, or `None` when the sum leaves the number type.
+///
+/// One checked count for every place this crate counts something -- a byte offset, a logical record
+/// number, a record index -- so an input past the number type is a structured refusal rather than a
+/// wrapped or a panicking addition.
+#[total]
+pub fn grew_by(value: usize, add: usize) -> Option<usize>
+    ensures {
+        (total : ℕ) → result ≡ Some total → total ≡ specs.grew_by value add
+    }
+{
+    value.checked_add(add)
+}
+
+/// Whether `start..end` is a span of a sequence that holds `count` elements.
+///
+/// A record reads a field with this, so a span it hands out is inside its buffer.
+#[total]
+pub fn span_within(start: usize, end: usize, count: usize) -> bool
+    ensures { result ≡ specs.span_within start end count }
+{
+    start <= end && end <= count
+}
+
+/// Whether a slice that starts at `start` and ends before `end` names `index`.
+#[total]
+pub fn member(start: usize, end: usize, index: usize, invert: bool) -> bool
+    ensures { result ≡ specs.member start end index invert }
+{
+    let inside = start <= index && index < end;
+    if invert { !inside } else { inside }
+}
+
+/// The lower of a range's two checked endpoints.
+#[total]
+pub fn span_low(first: usize, last: usize) -> usize
+    ensures { result ≡ specs.lower first last }
+{
+    if first < last { first } else { last }
+}
+
+/// The higher of a range's two checked endpoints.
+#[total]
+pub fn span_high(first: usize, last: usize) -> usize
+    ensures { result ≡ specs.higher first last }
+{
+    if first < last { last } else { first }
+}
+
+/// How many entries an inclusive span of `first` through `last` holds.
+#[total]
+pub fn span_size(first: usize, last: usize) -> usize
+    requires { first ≤ last × last < specs.max_index }
+    ensures { 1 ≤ result × result ≡ specs.span_count first last × result ≤ specs.max_index }
+{
+    last - first + 1
+}
+
+/// The entry that the `taken`th step of a reversed span from `low` through `high` names.
+#[total]
+pub fn span_down(low: usize, high: usize, taken: usize) -> usize
+    requires { low ≤ high × taken ≤ high - low }
+    ensures { low ≤ result × result ≤ high × result ≡ high - taken }
+{
+    high - taken
+}
+
+/// The entry that the `taken`th step of a natural span from `low` through `high` names.
+#[total]
+pub fn span_up(low: usize, high: usize, taken: usize) -> usize
+    requires { low ≤ high × taken ≤ high - low }
+    ensures { low ≤ result × result ≤ high × result ≡ low + taken }
+{
+    low + taken
+}

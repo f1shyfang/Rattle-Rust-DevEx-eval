@@ -1,0 +1,143 @@
+#![dialect(Rust)]
+
+//! The one name that a call makes for itself, and the one place it is made.
+//!
+//! Both directions stage: a pack writes its archive into an exclusive file and renames it onto the
+//! output, and an unpack makes every entry inside an exclusive directory and renames that onto the
+//! destination. The name starts with a dot, holds this process's number and an attempt, and is made
+//! with `O_CREAT | O_EXCL` or `mkdirat`, so a name that is there is not this call's: it tries the
+//! next one, and a call that runs out of names answers `EEXIST` rather than taking a name it did
+//! not make.
+//!
+//! The directory that this module makes is `0700` before `umask`, which can only narrow it, so
+//! nothing else can read what an unpack is still writing.
+//!
+//! # The name a caller already named
+//!
+//! A staging name is this crate's, but the caller chose the leaf that it will be renamed onto, and
+//! the two are only different by luck. `create_file` and `create_dir` therefore take the leaf that
+//! the caller asked for and skip any attempt whose name is that leaf: a benign destination called
+//! `.ouch-staging-1234-5` would otherwise be made as the staging name itself, and a later failure
+//! would remove -- or a success would publish over -- a name the caller had asked for. Skipping it
+//! costs one attempt and keeps the destination absent until the one rename.
+
+use crate::errors::Failure;
+use crate::files;
+use std::fs::File;
+use std::io;
+use std::vec::Vec;
+
+/// How a staging name starts.
+const START: &[u8] = b".ouch-staging-";
+
+/// How many names one call tries.
+const ATTEMPTS: u32 = 1024;
+
+/// Appends the decimal digits of `value` to `out`.
+fn push_decimal(out: &mut Vec<u8>, value: u32) {
+    let mut digits = [0u8; 10];
+    let mut count = 0;
+    let mut rest = value;
+    loop {
+        digits[count] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        count += 1;
+        if rest == 0 {
+            break;
+        }
+    }
+    while count > 0 {
+        count -= 1;
+        out.push(digits[count]);
+    }
+}
+
+/// The error that a call answers with when it runs out of names.
+fn no_name() -> io::Error {
+    io::Error::from_raw_os_error(files::EEXIST)
+}
+
+/// Whether two byte strings hold the same bytes.
+fn same(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut at = 0;
+    while at < left.len() {
+        if left[at] != right[at] {
+            return false;
+        }
+        at += 1;
+    }
+    true
+}
+
+/// The next name that is free inside `parent`, as `(attempt, name)`.
+#[unconfined]
+fn next_name(attempt: u32) -> Vec<u8> {
+    let mut name: Vec<u8> = Vec::new();
+    name.extend_from_slice(START);
+    push_decimal(&mut name, std::process::id());
+    name.push(b'-');
+    push_decimal(&mut name, attempt);
+    name
+}
+
+/// Makes an exclusive staging file inside the open directory `parent`, and keeps it open.
+///
+/// `exclude` is the leaf that the caller asked for: a staging name equal to it is skipped, so the
+/// destination stays absent until the rename that publishes this file.
+#[unconfined]
+pub fn create_file(parent: u32, exclude: &[u8]) -> Result<(Vec<u8>, File), Failure> {
+    let mut attempt: u32 = 0;
+    while attempt < ATTEMPTS {
+        let name = next_name(attempt);
+        if same(&name, exclude) {
+            attempt += 1;
+            continue;
+        }
+        match files::create_file_named(parent, &name) {
+            Ok(file) => return Ok((name, file)),
+            Err(error) => {
+                if !files::refused_with(&error, files::EEXIST) {
+                    return Err(Failure::Io(error));
+                }
+            }
+        }
+        attempt += 1;
+    }
+    Err(Failure::Io(no_name()))
+}
+
+/// Makes an exclusive staging directory inside the open directory `parent`, and keeps it open.
+///
+/// `exclude` is the destination leaf that the caller asked for: an attempt whose name is that leaf
+/// is skipped, so a benign destination with a staging name of its own is still absent until the one
+/// rename that publishes this directory.
+#[unconfined]
+pub fn create_dir(parent: u32, exclude: &[u8]) -> Result<(Vec<u8>, File), Failure> {
+    let mut attempt: u32 = 0;
+    while attempt < ATTEMPTS {
+        let name = next_name(attempt);
+        if same(&name, exclude) {
+            attempt += 1;
+            continue;
+        }
+        match files::make_dir_named(parent, &name) {
+            Ok(()) => match files::open_dir_named(parent, &name) {
+                Ok(directory) => return Ok((name, directory)),
+                Err(error) => {
+                    let _ = files::remove_dir_name(parent, &name);
+                    return Err(Failure::Io(error));
+                }
+            },
+            Err(error) => {
+                if !files::refused_with(&error, files::EEXIST) {
+                    return Err(Failure::Io(error));
+                }
+            }
+        }
+        attempt += 1;
+    }
+    Err(Failure::Io(no_name()))
+}

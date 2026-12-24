@@ -1,0 +1,2 @@
+-- The facts that `src/fs/files.rt` states of a name.
+pub mod Strings

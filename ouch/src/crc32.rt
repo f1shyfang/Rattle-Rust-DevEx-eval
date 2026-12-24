@@ -1,0 +1,70 @@
+#![dialect(Rust)]
+
+//! CRC-32/ISO-HDLC, the checksum that a gzip member's trailer and its optional header CRC16 hold.
+//!
+//! The polynomial is the reflected one that Ethernet, zlib's own `crc32` and Python's `binascii`
+//! share: `0xedb8_8320`, started from `0xffff_ffff` and complemented at the end. One table of 256
+//! words is built per call, in [`table`], so this module holds no mutable state and needs no
+//! initialization order.
+//!
+//! Nothing here allocates and nothing here can overflow: the loop only shifts, masks and XORs, so
+//! there is no bound to check and no contract to state. `specs/Gzip.antt` models this checksum arithmetically -- the reflected step
+//! (`crc_step`), the eight steps that make one table entry (`crc_entry 8`), the fold over a payload
+//! (`crc_sum`) and the final complement (`crc32`) -- and [`bit_step`] below is that step written
+//! once, so the two read alike.
+//!
+//! The model describes the arithmetic of the reflected polynomial, and the implementation uses the
+//! same polynomial. No contract joins the model to the code. The single step, the eight steps that
+//! make one table entry, and the fold over a payload with the final complement are the model's own
+//! statements about that arithmetic.
+
+/// The reflected polynomial of CRC-32/ISO-HDLC.
+const POLYNOMIAL: u32 = 0xedb8_8320;
+
+/// The value that the running sum starts from, and is complemented with at the end.
+const START: u32 = 0xffff_ffff;
+
+/// The bytes of one table entry: a byte's eight shifts of the polynomial.
+const BITS: u32 = 8;
+
+/// The entries of the table: one for each byte value.
+const ENTRIES: usize = 256;
+
+/// The CRC-32/ISO-HDLC of `bytes`.
+pub fn of(bytes: &[u8]) -> u32 {
+    let lookup = table();
+    let mut sum: u32 = START;
+    let mut at = 0;
+    while at < bytes.len() {
+        let slot = ((sum ^ bytes[at] as u32) & 0xff) as usize;
+        sum = lookup[slot] ^ (sum >> 8);
+        at += 1;
+    }
+    sum ^ START
+}
+
+/// One step of the reflected polynomial, which is `specs/Gzip.antt`'s `crc_step` read as code: the
+/// low bit decides whether the polynomial is folded in, and either way the word shifts down one bit.
+fn bit_step(value: u32) -> u32 {
+    if (value & 1) == 1 {
+        return POLYNOMIAL ^ (value >> 1);
+    }
+    value >> 1
+}
+
+/// The table that [`of`] reads: for each byte value, the eight steps of the polynomial it stands for.
+fn table() -> [u32; ENTRIES] {
+    let mut lookup = [0u32; ENTRIES];
+    let mut slot = 0;
+    while slot < ENTRIES {
+        let mut value = slot as u32;
+        let mut step = 0;
+        while step < BITS {
+            value = bit_step(value);
+            step += 1;
+        }
+        lookup[slot] = value;
+        slot += 1;
+    }
+    lookup
+}

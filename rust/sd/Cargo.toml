@@ -1,0 +1,11 @@
+[package]
+name = "sd"
+version = "1.0.0"
+edition = "2021"
+description = "Streamlined find-and-replace with a bounded regular expression engine"
+
+[dependencies]
+
+[[bin]]
+name = "sd"
+path = "src/main.rs"

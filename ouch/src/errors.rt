@@ -1,0 +1,226 @@
+#![dialect(Rust)]
+
+//! The failures this crate reports, kept apart by what the caller can do about them.
+//!
+//! [`Usage`] is a misuse of the command line: nothing was read or written, and the status is 2.
+//! [`Data`] is an archive, a name or an input that the subset refuses, and [`Failure::Io`] is a
+//! call that the kernel refused; both are status 1.
+//!
+//! Every variant carries no payload, so a failure is small and compares as a word. A message is
+//! one fixed sentence from [`Failure::text`], and the command line writes it after `ouch: `.
+
+use std::io;
+
+/// A misuse of the command line: status 2.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Usage {
+    /// No command word.
+    NoCommand,
+    /// A command word this subset does not have.
+    UnknownCommand,
+    /// An option this subset does not have.
+    UnknownOption,
+    /// An option that takes a value, with none after it.
+    MissingValue,
+    /// The same option given twice.
+    DuplicateOption,
+    /// Too few positionals, or too many.
+    OperandCount,
+    /// An output or archive name that does not end in `.tar`, `.tar.gz`, `.tgz` or `.gz`.
+    NotTar,
+    /// An argument that holds a zero or is not text.
+    NotText,
+    /// `decompress` without `--dir`.
+    NoDestination,
+    /// A path that is not one this subset opens: an empty, `.` or `..` component, or no text.
+    BadName,
+    /// An archive destination that lies inside a source tree.
+    OutputInSource,
+}
+
+/// Data that the subset refuses, or an input that cannot be read as one: status 1.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Data {
+    /// A raw input longer than the raw limit.
+    RawTooLarge,
+    /// An archive longer than the archive limit.
+    ArchiveTooLarge,
+    /// One entry's payload longer than the entry limit.
+    EntryTooLarge,
+    /// More entries than the entry count allows.
+    TooManyEntries,
+    /// More path components than the component limit allows.
+    TooManyComponents,
+    /// One path component longer than the byte limit allows.
+    ComponentTooLong,
+    /// A path outside the canonical relative policy, or one that ustar cannot hold.
+    BadPath,
+    /// A header whose magic and version are neither ustar's nor GNU's.
+    NotUstar,
+    /// A header field that is not the octal it has to be.
+    BadHeader,
+    /// A field in base-256, which this subset does not read.
+    Base256,
+    /// A header whose recorded checksum is not its unsigned sum.
+    BadChecksum,
+    /// A type flag for a link, an extension record, a sparse file or a special file.
+    UnsupportedType,
+    /// A link name where this subset expects none.
+    LinkName,
+    /// A directory header that carries a payload.
+    DirectorySize,
+    /// An archive that stops in the middle of a header, a payload or its end blocks.
+    Truncated,
+    /// An archive with fewer than two zero blocks at its end.
+    MissingEnd,
+    /// An archive whose last block is not whole.
+    TrailingGarbage,
+    /// A block after the end blocks that is not zero.
+    NonZeroAfterEnd,
+    /// A byte in the zeros that pad a payload that is not zero.
+    BadPadding,
+    /// Two headers for one path, or two input names for one entry.
+    DuplicatePath,
+    /// One path used as both a file and a directory.
+    PathConflict,
+    /// A source file that is a link, a socket, a device or a pipe.
+    UnsupportedSource,
+    /// A source file whose type or length is not the one that was measured.
+    SourceChanged,
+    /// A writer's output that does not parse back to the manifest it was made from.
+    GeneratedMismatch,
+    /// A file that did not land with the bytes it was given.
+    Incomplete,
+    /// A gzip header whose magic is not `1f 8b`, or whose method is not deflate.
+    GzipNotGzip,
+    /// A gzip header with one of its three reserved flag bits set.
+    GzipReserved,
+    /// A gzip header's optional fields: over 64 KiB, a length past the member, or no terminator.
+    GzipMetadata,
+    /// A gzip header's own CRC16, which is not the low 16 bits of its bytes' CRC32.
+    GzipBadHeaderCrc,
+    /// A deflate stream that is not one this subset reads.
+    GzipInvalid,
+    /// A member whose decoded bytes need more room than the caller's buffer holds.
+    GzipTooSmall,
+    /// A member whose CRC32 is not its decoded bytes' CRC32.
+    GzipChecksum,
+    /// A member whose ISIZE is not its decoded length.
+    GzipLength,
+    /// Bytes after a member's trailer: a second member, or bytes that are not one.
+    GzipTrailing,
+    /// A generated member over the compressed limit: one this subset would not read back.
+    CompressedTooLarge,
+    /// A `.gz` output whose one source is not one regular file.
+    NotSingleFile,
+    /// A `.gz` archive that `list` was given: a member of one file has no headers to show.
+    NotAListing,
+}
+
+/// Why a command failed.
+pub enum Failure {
+    /// A misuse of the command line.
+    Usage(Usage),
+    /// Data that the subset refuses.
+    Data(Data),
+    /// A call that the kernel refused.
+    Io(io::Error),
+}
+
+impl Failure {
+    /// The status that the command line answers with.
+    pub fn status(&self) -> u8 {
+        match self {
+            Failure::Usage(_) => 2,
+            Failure::Data(_) => 1,
+            Failure::Io(_) => 1,
+        }
+    }
+
+    /// The one sentence that describes this failure.
+    pub fn text(&self) -> &'static str {
+        match self {
+            Failure::Usage(usage) => usage.text(),
+            Failure::Data(data) => data.text(),
+            Failure::Io(_) => "a file call was refused",
+        }
+    }
+
+    /// The kernel's error number, when a call was refused.
+    pub fn number(&self) -> Option<i32> {
+        match self {
+            Failure::Io(error) => error.raw_os_error(),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for Failure {
+    fn from(error: io::Error) -> Failure {
+        Failure::Io(error)
+    }
+}
+
+impl Usage {
+    /// The one sentence that describes this misuse.
+    pub fn text(&self) -> &'static str {
+        match self {
+            Usage::NoCommand => "a command is required: compress, list or decompress",
+            Usage::UnknownCommand => "that command is not one of compress, list or decompress",
+            Usage::UnknownOption => "that option is not supported",
+            Usage::MissingValue => "that option needs a value",
+            Usage::DuplicateOption => "that option was given twice",
+            Usage::OperandCount => "that command has the wrong number of arguments",
+            Usage::NotTar => "this subset handles only names that end in .tar, .tar.gz, .tgz or .gz",
+            Usage::NotText => "an argument is not text",
+            Usage::NoDestination => "decompress needs --dir NEW_DIR",
+            Usage::BadName => "a name is not one this subset opens: it may not be empty, `.` or `..`",
+            Usage::OutputInSource => "the output lies inside a source tree",
+        }
+    }
+}
+
+impl Data {
+    /// The one sentence that describes this refusal.
+    pub fn text(&self) -> &'static str {
+        match self {
+            Data::RawTooLarge => "the input archive is over the raw limit",
+            Data::ArchiveTooLarge => "the archive is over the archive limit",
+            Data::EntryTooLarge => "one entry is over the entry limit",
+            Data::TooManyEntries => "the archive has too many entries",
+            Data::TooManyComponents => "a path has too many components",
+            Data::ComponentTooLong => "a path component is too long",
+            Data::BadPath => "a path is outside the canonical relative policy",
+            Data::NotUstar => "a header is neither ustar nor GNU",
+            Data::BadHeader => "a header field is not the octal it has to be",
+            Data::Base256 => "a header field is in base-256",
+            Data::BadChecksum => "a header checksum does not match",
+            Data::UnsupportedType => "the archive holds a type this subset refuses",
+            Data::LinkName => "a header carries a link name",
+            Data::DirectorySize => "a directory header carries a payload",
+            Data::Truncated => "the archive stops in the middle of something",
+            Data::MissingEnd => "the archive does not end with two zero blocks",
+            Data::TrailingGarbage => "the archive ends with a partial block",
+            Data::NonZeroAfterEnd => "a block after the end blocks is not zero",
+            Data::BadPadding => "the zeros that pad a payload are not zero",
+            Data::DuplicatePath => "two entries have one path",
+            Data::PathConflict => "one path is both a file and a directory",
+            Data::UnsupportedSource => "a source is a link, a socket, a device or a pipe",
+            Data::SourceChanged => "a source changed while it was read",
+            Data::GeneratedMismatch => "the generated archive does not match its manifest",
+            Data::Incomplete => "a file did not land with the bytes it was given",
+            Data::GzipNotGzip => "a gzip header is not one: its magic is not 1f 8b, or its method is not deflate",
+            Data::GzipReserved => "a gzip header sets a reserved flag bit",
+            Data::GzipMetadata => "a gzip header's optional fields are over their bound or run past the member",
+            Data::GzipBadHeaderCrc => "a gzip header's CRC16 is not its bytes' CRC32's low 16 bits",
+            Data::GzipInvalid => "a gzip member's deflate stream is not one this subset reads",
+            Data::GzipTooSmall => "a gzip member needs more room than its output buffer holds",
+            Data::GzipChecksum => "a gzip member's CRC32 is not its decoded bytes' CRC32",
+            Data::GzipLength => "a gzip member's ISIZE is not its decoded length",
+            Data::GzipTrailing => "a gzip member is followed by bytes that are not part of it",
+            Data::CompressedTooLarge => "the compressed archive is over the raw limit",
+            Data::NotSingleFile => "a .gz output takes one regular file",
+            Data::NotAListing => "a .gz member holds one file, and list shows a tar's entries",
+        }
+    }
+}

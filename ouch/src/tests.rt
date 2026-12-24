@@ -1,0 +1,59 @@
+#![dialect(Rust)]
+
+use crate::codec;
+
+/// Whether two byte strings hold the same bytes.
+fn same(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut at = 0;
+    while at < left.len() {
+        if left[at] != right[at] {
+            return false;
+        }
+        at += 1;
+    }
+    true
+}
+
+/// Payload for the text raw-DEFLATE round trip.
+const TEXT: &[u8] = b"hello, ouch\n";
+
+/// Payload for the binary raw-DEFLATE round trip: the NUL, the high bytes, and every bit pattern.
+const BINARY: [u8; 32] = [
+    0x00, 0xFF, 0x01, 0xFE, 0x7F, 0x80, 0x02, 0xFD, 0x10, 0xEF, 0x20, 0xDF, 0x30, 0xCF, 0x40, 0xBF,
+    0x50, 0xAF, 0x60, 0x9F, 0x70, 0x8F, 0x0D, 0x0A, 0x00, 0xFF, 0x55, 0xAA, 0x33, 0xCC, 0x0F, 0xF0,
+];
+
+#[test]
+fn deflates_and_inflates_text() {
+    let mut packed = [0u8; 17];
+    let written = codec::deflate(TEXT, 6, &mut packed);
+    assert!(written <= 17);
+    let mut unpacked = [0u8; 12];
+    match codec::inflate(&packed[..written], &mut unpacked) {
+        Ok((decoded, consumed)) => {
+            assert!(decoded == 12);
+            assert!(consumed == written);
+            assert!(same(&unpacked[..decoded], TEXT));
+        }
+        Err(_) => assert!(same(b"", b"inflate failed")),
+    }
+}
+
+#[test]
+fn deflates_and_inflates_binary() {
+    let mut packed = [0u8; 37];
+    let written = codec::deflate(&BINARY, 6, &mut packed);
+    assert!(written <= 37);
+    let mut unpacked = [0u8; 32];
+    match codec::inflate(&packed[..written], &mut unpacked) {
+        Ok((decoded, consumed)) => {
+            assert!(decoded == 32);
+            assert!(consumed == written);
+            assert!(same(&unpacked[..decoded], &BINARY));
+        }
+        Err(_) => assert!(same(b"", b"inflate failed")),
+    }
+}

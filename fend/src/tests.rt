@@ -1,0 +1,833 @@
+//! The number core's own cases.
+//!
+//! Each one goes through the same functions the command line will: the constructor, an operation and
+//! the formatter, so a case checks the arithmetic and the text together. A test may panic, so a false
+//! `assert!` shows up when it runs and costs no proof.
+//!
+//! The expected text in the formatting cases comes from the Rust fend, whose own output these were
+//! compared with: `1/8` is `0.125`, `1/3` is `approx. 0.3333333333`, and `1/524288` is
+//! `0.0000019073486328125`. The odd `approx. 1` and `approx. 1.0000000000` for `2/30000000000` and
+//! `29999999999/30000000000` are fend's own wording, kept on purpose: `format.rt` says why.
+
+use crate::format;
+use crate::number::{Num, NumError, LIMIT};
+use crate::parse;
+use crate::units::{Dimension, Display, Name, Quantity, UnitError};
+
+/// A value, built through the constructor. A case whose own input were out of range would compare
+/// against `0` here, so the cases that check the range call the constructor themselves.
+fn value(negative: bool, mag: u128, den: u128) -> Num {
+    match Num::from_parts(negative, mag, den) {
+        Ok(value) => value,
+        Err(_) => {
+            assert!(false);
+            Num::zero()
+        }
+    }
+}
+
+/// A whole number.
+fn whole(mag: u128) -> Num {
+    value(false, mag, 1)
+}
+
+/// The bytes of a text, so that a case can hold an expected form in a `Vec`.
+fn bytes(text: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(text);
+    out
+}
+
+/// The decimal text of a value.
+fn decimal(of: &Num) -> Vec<u8> {
+    format::to_decimal(of)
+}
+
+/// The fraction text of a value.
+fn fraction(of: &Num) -> Vec<u8> {
+    format::to_fraction(of)
+}
+
+/// What an operation answered: its fraction text, or the name of its error.
+fn outcome(result: Result<Num, NumError>) -> Vec<u8> {
+    match result {
+        Ok(value) => fraction(&value),
+        Err(NumError::ZeroDenominator) => bytes(b"ZeroDenominator"),
+        Err(NumError::OutOfRange) => bytes(b"OutOfRange"),
+        Err(NumError::ExponentTooLarge) => bytes(b"ExponentTooLarge"),
+        Err(NumError::ZeroBaseNegativePower) => bytes(b"ZeroBaseNegativePower"),
+        Err(NumError::ZeroToTheZeroPower) => bytes(b"ZeroToTheZeroPower"),
+        Err(NumError::EmptyLiteral) => bytes(b"EmptyLiteral"),
+        Err(NumError::BadLiteral) => bytes(b"BadLiteral"),
+    }
+}
+
+/// The value that a literal names.
+fn literal(text: &[u8]) -> Num {
+    match parse::parse(text) {
+        Ok(value) => value,
+        Err(_) => {
+            assert!(false);
+            Num::zero()
+        }
+    }
+}
+
+/// The decimal text that a literal reads as, or the name of its error.
+fn reading(text: &[u8]) -> Vec<u8> {
+    match parse::parse(text) {
+        Ok(value) => format::to_decimal(&value),
+        Err(NumError::EmptyLiteral) => bytes(b"EmptyLiteral"),
+        Err(NumError::BadLiteral) => bytes(b"BadLiteral"),
+        Err(_) => bytes(b"OutOfRange"),
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// The canonical form
+
+#[test]
+fn limit_is_within_the_bound() {
+    assert!(crate::number::fits(1_000_000_000_000_000_000));
+}
+
+#[test]
+fn one_over_the_bound_is_out() {
+    assert!(!crate::number::fits(1_000_000_000_000_000_001));
+}
+
+#[test]
+fn zero_has_one_spelling() {
+    let zero = value(false, 0, 7);
+    assert!(zero.is_zero());
+    assert!(!zero.is_negative());
+    assert!(decimal(&zero) == bytes(b"0"));
+    assert!(fraction(&zero) == bytes(b"0"));
+}
+
+#[test]
+fn a_negative_zero_is_a_zero() {
+    let zero = value(true, 0, 3);
+    assert!(zero.is_zero());
+    assert!(!zero.is_negative());
+    assert!(decimal(&zero) == bytes(b"0"));
+}
+
+#[test]
+fn common_factors_are_divided_out() {
+    assert!(fraction(&value(false, 6, 4)) == bytes(b"3/2"));
+    assert!(fraction(&value(true, 100, 250)) == bytes(b"-2/5"));
+    assert!(fraction(&value(false, 4, 2)) == bytes(b"2"));
+    assert!(value(false, 1000, 8).denominator() == 1);
+}
+
+#[test]
+fn a_whole_number_prints_no_denominator() {
+    assert!(fraction(&whole(7)) == bytes(b"7"));
+    assert!(fraction(&value(true, 7, 1)) == bytes(b"-7"));
+}
+
+#[test]
+fn the_bound_itself_is_a_value() {
+    let top = whole(LIMIT);
+    assert!(decimal(&top) == bytes(b"1000000000000000000"));
+    let tiny = value(false, 1, LIMIT);
+    assert!(decimal(&tiny) == bytes(b"0.000000000000000001"));
+}
+
+#[test]
+fn over_the_bound_is_out_of_range() {
+    assert!(outcome(Num::from_int(LIMIT + 1)) == bytes(b"OutOfRange"));
+    assert!(outcome(Num::from_parts(false, LIMIT + 1, 1)) == bytes(b"OutOfRange"));
+    assert!(outcome(Num::from_parts(false, 1, LIMIT + 1)) == bytes(b"OutOfRange"));
+    assert!(outcome(Num::from_int(LIMIT)) == bytes(b"1000000000000000000"));
+}
+
+#[test]
+fn a_zero_denominator_is_an_error() {
+    assert!(outcome(Num::from_parts(false, 1, 0)) == bytes(b"ZeroDenominator"));
+    assert!(outcome(Num::from_parts(true, 0, 0)) == bytes(b"ZeroDenominator"));
+}
+
+// ------------------------------------------------------------------------------------------------
+// Arithmetic
+
+#[test]
+fn thirds_add_to_a_half() {
+    let third = value(false, 1, 3);
+    let sixth = value(false, 1, 6);
+    assert!(outcome(third.add(sixth)) == bytes(b"1/2"));
+}
+
+#[test]
+fn a_half_plus_a_third() {
+    assert!(outcome(value(false, 1, 2).add(value(false, 1, 3))) == bytes(b"5/6"));
+    assert!(outcome(value(false, 29999999999, 30000000000).add(value(false, 1, 30000000000))) == bytes(b"1"));
+}
+
+#[test]
+fn subtracting() {
+    assert!(outcome(value(false, 1, 2).sub(value(false, 1, 3))) == bytes(b"1/6"));
+    assert!(outcome(value(false, 1, 3).sub(value(false, 1, 2))) == bytes(b"-1/6"));
+    assert!(outcome(whole(LIMIT).sub(whole(LIMIT))) == bytes(b"0"));
+}
+
+#[test]
+fn a_value_minus_itself_is_zero() {
+    let result = value(true, 22, 7).sub(value(true, 22, 7));
+    assert!(outcome(result) == bytes(b"0"));
+}
+
+#[test]
+fn products() {
+    assert!(outcome(value(false, 2, 3).mul(value(false, 3, 4))) == bytes(b"1/2"));
+    assert!(outcome(value(true, 2, 3).mul(value(false, 3, 4))) == bytes(b"-1/2"));
+    assert!(outcome(value(true, 2, 3).mul(value(true, 3, 4))) == bytes(b"1/2"));
+    assert!(outcome(whole(0).mul(whole(LIMIT))) == bytes(b"0"));
+}
+
+#[test]
+fn quotients() {
+    assert!(outcome(value(false, 1, 2).div(value(false, 3, 4))) == bytes(b"2/3"));
+    assert!(outcome(value(false, 1, 2).div(value(true, 2, 1))) == bytes(b"-1/4"));
+    assert!(outcome(whole(LIMIT).div(whole(LIMIT))) == bytes(b"1"));
+}
+
+#[test]
+fn division_by_zero_is_an_error() {
+    assert!(outcome(value(false, 1, 2).div(Num::zero())) == bytes(b"ZeroDenominator"));
+    assert!(outcome(Num::zero().div(Num::zero())) == bytes(b"ZeroDenominator"));
+}
+
+#[test]
+fn a_negative_denominator_is_an_error() {
+    // There are no negative denominators: the sign is a flag, and `den` is a magnitude.
+    assert!(outcome(Num::from_parts(false, 1, 0)) == bytes(b"ZeroDenominator"));
+}
+
+#[test]
+fn a_sum_past_the_bound_is_an_error() {
+    assert!(outcome(whole(LIMIT).add(whole(LIMIT))) == bytes(b"OutOfRange"));
+    assert!(outcome(whole(LIMIT).mul(whole(2))) == bytes(b"OutOfRange"));
+    assert!(outcome(value(false, LIMIT, 1).add(value(false, 1, LIMIT))) == bytes(b"OutOfRange"));
+}
+
+#[test]
+fn negation() {
+    assert!(outcome(Ok(value(false, 5, 3).negate())) == bytes(b"-5/3"));
+    assert!(outcome(Ok(value(true, 5, 3).negate().negate())) == bytes(b"-5/3"));
+    assert!(outcome(Ok(Num::zero().negate())) == bytes(b"0"));
+}
+
+#[test]
+fn powers() {
+    assert!(outcome(value(false, 2, 3).pow(false, 3)) == bytes(b"8/27"));
+    assert!(outcome(value(false, 2, 3).pow(false, 0)) == bytes(b"1"));
+    assert!(outcome(value(false, 2, 3).pow(true, 2)) == bytes(b"9/4"));
+    assert!(outcome(value(false, 2, 3).pow(true, 3)) == bytes(b"27/8"));
+    assert!(outcome(value(true, 2, 1).pow(false, 3)) == bytes(b"-8"));
+    assert!(outcome(value(true, 2, 1).pow(false, 2)) == bytes(b"4"));
+    assert!(outcome(Num::zero().pow(false, 3)) == bytes(b"0"));
+    assert!(outcome(value(false, 2, 3).pow(false, 32)) == bytes(b"4294967296/1853020188851841"));
+    assert!(outcome(value(false, 1, 1).pow(false, 32)) == bytes(b"1"));
+    assert!(outcome(whole(10).pow(false, 32)) == bytes(b"OutOfRange"));
+}
+
+#[test]
+fn powers_that_have_no_value() {
+    assert!(outcome(Num::zero().pow(true, 1)) == bytes(b"ZeroBaseNegativePower"));
+    // fend keeps `0^0` undefined rather than one.
+    assert!(outcome(Num::zero().pow(false, 0)) == bytes(b"ZeroToTheZeroPower"));
+    assert!(outcome(value(false, 2, 3).pow(false, 33)) == bytes(b"ExponentTooLarge"));
+    assert!(outcome(value(false, 2, 3).pow(true, 33)) == bytes(b"ExponentTooLarge"));
+}
+
+// ------------------------------------------------------------------------------------------------
+// Text
+
+#[test]
+fn an_eighth_is_exact() {
+    assert!(decimal(&value(false, 1, 8)) == bytes(b"0.125"));
+}
+
+#[test]
+fn five_quarters() {
+    assert!(decimal(&value(false, 5, 4)) == bytes(b"1.25"));
+}
+
+#[test]
+fn a_third_is_approximate() {
+    assert!(decimal(&value(false, 1, 3)) == bytes(b"approx. 0.3333333333"));
+    assert!(decimal(&value(true, 1, 3)) == bytes(b"approx. -0.3333333333"));
+    assert!(decimal(&value(false, 1, 7)) == bytes(b"approx. 0.1428571429"));
+    assert!(decimal(&value(false, 2, 3)) == bytes(b"approx. 0.6666666667"));
+    assert!(decimal(&value(false, 1, 6)) == bytes(b"approx. 0.1666666667"));
+}
+
+#[test]
+fn short_exact_expansions() {
+    assert!(decimal(&value(false, 1, 16)) == bytes(b"0.0625"));
+    assert!(decimal(&value(false, 7, 8)) == bytes(b"0.875"));
+    assert!(decimal(&value(false, 1, 40)) == bytes(b"0.025"));
+    assert!(decimal(&value(false, 1234, 10000)) == bytes(b"0.1234"));
+    assert!(decimal(&value(false, 1, 32)) == bytes(b"0.03125"));
+    assert!(decimal(&value(false, 1, 2048)) == bytes(b"0.00048828125"));
+    assert!(decimal(&value(false, 33554431, 33554432)) == bytes(b"0.9999999701976776123046875"));
+    assert!(decimal(&value(false, 999999999999999999, 1000000000000000000)) == bytes(b"0.999999999999999999"));
+}
+
+#[test]
+fn a_zero_digit_at_the_limit_is_not_printed() {
+    // `1/81` is `0.0123456790123…`: the tenth fraction digit is zero, and fend holds it back, so the
+    // approximate form stops at nine digits rather than writing the zero.
+    assert!(decimal(&value(false, 1, 81)) == bytes(b"approx. 0.012345679"));
+    assert!(decimal(&value(false, 1, 12)) == bytes(b"approx. 0.0833333333"));
+    assert!(decimal(&value(false, 5, 12)) == bytes(b"approx. 0.4166666667"));
+    assert!(decimal(&value(false, 1, 999999999999999999)) == bytes(b"approx. 0"));
+}
+
+#[test]
+fn the_widest_intermediate() {
+    // Parts of `10^18` each: the products reach `10^36`, and they are exact, so these are values.
+    let nines = value(false, 999999999999999999, 1000000000000000000);
+    let last = value(false, 1, 1000000000000000000);
+    assert!(outcome(nines.add(last)) == bytes(b"1"));
+    assert!(outcome(value(false, 1, LIMIT).add(value(false, 1, LIMIT))) == bytes(b"1/500000000000000000"));
+    assert!(outcome(value(false, LIMIT, 1).mul(value(false, 1, LIMIT))) == bytes(b"1"));
+    assert!(outcome(value(false, 1, 3).mul(whole(3))) == bytes(b"1"));
+    assert!(outcome(value(false, 1, 3).add(value(false, 1, 3))) == bytes(b"2/3"));
+    assert!(outcome(value(false, 1, 999999999999999999).add(Num::zero())) == bytes(b"1/999999999999999999"));
+}
+
+#[test]
+fn an_in_range_value_whose_sum_is_not() {
+    // `1/999999999999999999 + 1/999999999999999998` is about `2 * 10^-18`, and its parts are
+    // `(2 * 10^18 - 3)` over their product, which is past `LIMIT`: the canonical bound refuses it
+    // rather than answering a value whose parts are too wide.
+    let small = value(false, 1, 999999999999999999);
+    let next = value(false, 1, 999999999999999998);
+    assert!(outcome(small.add(next)) == bytes(b"OutOfRange"));
+}
+
+#[test]
+fn a_long_exact_expansion() {
+    assert!(decimal(&value(false, 1, 524288)) == bytes(b"0.0000019073486328125"));
+    assert!(decimal(&value(false, 1, 1024)) == bytes(b"0.0009765625"));
+    assert!(decimal(&value(false, 123456789, 1000000000)) == bytes(b"0.123456789"));
+    assert!(decimal(&value(false, 1, 1000000000000)) == bytes(b"0.000000000001"));
+}
+
+#[test]
+fn fend_buffers_the_fraction_digits_it_does_not_print() {
+    // Ten fraction digits of zero, then a round-up digit that raises the integer part.
+    assert!(decimal(&value(false, 2, 30000000000)) == bytes(b"approx. 1"));
+    assert!(decimal(&value(false, 1, 30000000000)) == bytes(b"approx. 0"));
+    assert!(decimal(&value(false, 1, 3000000000)) == bytes(b"approx. 0.0000000003"));
+    assert!(decimal(&value(false, 1, 300000000)) == bytes(b"approx. 0.0000000033"));
+    assert!(decimal(&value(false, 5, 30000000000)) == bytes(b"approx. 0.0000000002"));
+    assert!(decimal(&value(false, 7, 30000000000)) == bytes(b"approx. 0.0000000002"));
+}
+
+#[test]
+fn a_tiny_negative_rounds_to_zero() {
+    assert!(decimal(&value(true, 1, 300000000000000000)) == bytes(b"approx. 0"));
+}
+
+#[test]
+fn nines_carry_into_a_whole() {
+    assert!(decimal(&value(false, 29999999999, 30000000000)) == bytes(b"approx. 1.0000000000"));
+}
+
+#[test]
+fn a_fraction_keeps_both_parts() {
+    assert!(fraction(&value(true, 7, 3)) == bytes(b"-7/3"));
+    assert!(fraction(&value(false, 1, 2)) == bytes(b"1/2"));
+    assert!(fraction(&value(false, 1, 3)) == bytes(b"1/3"));
+    assert!(fraction(&value(true, 1, 30000000000)) == bytes(b"-1/30000000000"));
+}
+
+// ------------------------------------------------------------------------------------------------
+// Literals
+
+#[test]
+fn a_plain_literal() {
+    assert!(!literal(b"42").is_zero());
+    assert!(decimal(&literal(b"42")) == bytes(b"42"));
+    assert!(decimal(&literal(b"0")) == bytes(b"0"));
+    assert!(decimal(&literal(b"-7")) == bytes(b"-7"));
+    assert!(decimal(&literal(b"00042")) == bytes(b"42"));
+}
+
+#[test]
+fn a_fraction_literal() {
+    assert!(decimal(&literal(b"0.5")) == bytes(b"0.5"));
+    assert!(decimal(&literal(b"-0.5")) == bytes(b"-0.5"));
+    assert!(decimal(&literal(b".5")) == bytes(b"0.5"));
+    // fend reads `5.` as a missing digit, so a literal needs one after the point.
+    assert!(reading(b"5.") == bytes(b"BadLiteral"));
+    assert!(decimal(&literal(b"0.125")) == bytes(b"0.125"));
+    assert!(decimal(&literal(b"2.50")) == bytes(b"2.5"));
+}
+
+#[test]
+fn a_scientific_literal() {
+    assert!(decimal(&literal(b"1e10")) == bytes(b"10000000000"));
+    assert!(decimal(&literal(b"1e-10")) == bytes(b"0.0000000001"));
+    assert!(decimal(&literal(b"1.25E3")) == bytes(b"1250"));
+    assert!(decimal(&literal(b"2.5e-1")) == bytes(b"0.25"));
+    assert!(decimal(&literal(b"1e0")) == bytes(b"1"));
+    assert!(decimal(&literal(b"-2.5e-1")) == bytes(b"-0.25"));
+}
+
+#[test]
+fn the_scientific_exponent_limit_is_separate() {
+    // A literal names an exponent of at most 38 in either direction. That limit is checked on the
+    // exponent itself, before the value is formed, so a zero significand shows it on its own.
+    assert!(reading(b"0e38") == bytes(b"0"));
+    assert!(reading(b"0e+38") == bytes(b"0"));
+    assert!(reading(b"0e-38") == bytes(b"0"));
+    // The oracle accepts `0e39` because its numbers are unbounded; this rewrite refuses the
+    // exponent itself, which is the documented boundary.
+    assert!(reading(b"0e39") == bytes(b"OutOfRange"));
+    assert!(reading(b"0e+39") == bytes(b"OutOfRange"));
+    assert!(reading(b"0e-39") == bytes(b"OutOfRange"));
+    // Leading zeros in the exponent are digits like any other, and a long run does not wrap.
+    assert!(reading(b"0e038") == bytes(b"0"));
+    assert!(reading(b"0e0039") == bytes(b"OutOfRange"));
+    assert!(reading(b"0e0000000000000000000000000000000000000039") == bytes(b"OutOfRange"));
+    // The value bound is a second, independent check: these name exponents inside 38 and are still
+    // refused, because the values they name do not fit `LIMIT`.
+    assert!(reading(b"1e38") == bytes(b"OutOfRange"));
+    assert!(reading(b"1e-38") == bytes(b"OutOfRange"));
+    assert!(reading(b"1e37") == bytes(b"OutOfRange"));
+    assert!(reading(b"1e-37") == bytes(b"OutOfRange"));
+}
+
+#[test]
+fn trailing_zero_digits_do_not_change_a_value() {
+    // More than 38 digits after the point, and still `1/2`: the trailing zeros are not places.
+    assert!(fraction(&literal(b"0.5000000000000000000000000000000000000000")) == bytes(b"1/2"));
+    assert!(reading(b"0.0000000000000000000000000000000000000005") == bytes(b"OutOfRange"));
+}
+
+#[test]
+fn the_bounds_of_a_literal() {
+    assert!(reading(b"1000000000000000000") == bytes(b"1000000000000000000"));
+    assert!(reading(b"1000000000000000001") == bytes(b"OutOfRange"));
+    assert!(reading(b"1e18") == bytes(b"1000000000000000000"));
+    assert!(reading(b"1e19") == bytes(b"OutOfRange"));
+    assert!(reading(b"1e-18") == bytes(b"0.000000000000000001"));
+    assert!(reading(b"1e-19") == bytes(b"OutOfRange"));
+    assert!(reading(b"0.0000000000000000001") == bytes(b"OutOfRange"));
+}
+
+#[test]
+fn the_width_of_a_significand() {
+    // The 35 trailing zeros are no part of `123`, so not one of them is held.
+    assert!(reading(b"12300000000000000000000000000000000000e-35") == bytes(b"123"));
+    // A 39-digit mantissa is `123` at `10^-2` once its zeros are cancelled: `1.23`, not a refusal.
+    assert!(reading(b"123000000000000000000000000000000000000e-38") == bytes(b"1.23"));
+    assert!(fraction(&literal(b"123000000000000000000000000000000000000e-38")) == bytes(b"123/100"));
+    // A significand of more than 78 digits names no value inside the bound, whatever its exponent
+    // says. The first of these is 78 digits and refused for the denominator that its exponent
+    // leaves; the second is 80 and refused for its width, before the exponent is even used.
+    let long: [&[u8]; 2] = [
+        b"10000000000000000000000000000000000000000000000000000000000000000000000000001e-38",
+        b"100000000000000000000000000000000000000000000000000000000000000000000000000001e-38",
+    ];
+    assert!(reading(long[0]) == bytes(b"OutOfRange"));
+    assert!(reading(long[1]) == bytes(b"OutOfRange"));
+}
+
+#[test]
+fn a_long_expansion_that_reduces_into_the_bound() {
+    // `1/2^59` is 59 places long and its written form has a 42-digit significand, both past the 38
+    // that a literal used to be held in: the twos divide out and leave `1/576460752303423488`.
+    assert!(
+        fraction(&literal(b"0.00000000000000000173472347597680709441192448139190673828125"))
+            == bytes(b"1/576460752303423488")
+    );
+    // The same value can be read below `10^18` only by that reduction, and it is exact.
+    assert!(
+        decimal(&literal(b"0.00000000000000000173472347597680709441192448139190673828125"))
+            == bytes(b"0.00000000000000000173472347597680709441192448139190673828125")
+    );
+    // `1/2^40`, at 40 places, which is past the 38 places that a literal used to be held to.
+    assert!(
+        fraction(&literal(b"0.0000000000009094947017729282379150390625")) == bytes(b"1/1099511627776")
+    );
+    // A power of two below the point can divide out its fives instead: `1/5^18` keeps its 18 twos.
+    assert!(fraction(&literal(b"0.000000000000262144")) == bytes(b"1/3814697265625"));
+}
+
+#[test]
+fn long_trailing_zeros_are_not_places() {
+    // 100 fraction digits, one of them not zero: the zeros are cancelled and the value is `1/10`.
+    assert!(
+        fraction(&literal(b"0.10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"))
+            == bytes(b"1/10")
+    );
+    // 60 zeros name no places at all, so a literal that names only zeros is zero.
+    assert!(decimal(&literal(b"0.000000000000000000000000000000000000000000000000000000000000")) == bytes(b"0"));
+    assert!(literal(b"0.000000000000000000000000000000000000000000000000000000000000").is_zero());
+    // A zero that a digit follows is a place, and one that nothing follows is not.
+    assert!(fraction(&literal(b"0.0105")) == bytes(b"21/2000"));
+}
+
+#[test]
+fn a_bad_literal() {
+    assert!(reading(b"") == bytes(b"EmptyLiteral"));
+    assert!(reading(b"-") == bytes(b"EmptyLiteral"));
+    assert!(reading(b"1.2.3") == bytes(b"BadLiteral"));
+    assert!(reading(b"abc") == bytes(b"BadLiteral"));
+    assert!(reading(b"1x") == bytes(b"BadLiteral"));
+    assert!(reading(b"1e") == bytes(b"BadLiteral"));
+    assert!(reading(b"1e+") == bytes(b"BadLiteral"));
+    assert!(reading(b"--1") == bytes(b"BadLiteral"));
+    assert!(reading(b"e5") == bytes(b"BadLiteral"));
+    assert!(reading(b"1/2") == bytes(b"BadLiteral"));
+}
+
+#[test]
+fn a_literal_round_trip() {
+    // Every literal that reads back as decimal text reads the same again.
+    let texts: [&[u8]; 6] = [b"0.125", b"-7/3x", b"1.25", b"0.5", b"-42", b"0.0009765625"];
+    assert!(decimal(&literal(texts[0])) == bytes(b"0.125"));
+    assert!(reading(texts[1]) == bytes(b"BadLiteral"));
+    assert!(decimal(&literal(texts[2])) == bytes(b"1.25"));
+    assert!(decimal(&literal(texts[3])) == bytes(b"0.5"));
+    assert!(decimal(&literal(texts[4])) == bytes(b"-42"));
+    assert!(decimal(&literal(texts[5])) == bytes(b"0.0009765625"));
+}
+
+// ------------------------------------------------------------------------------------------------
+// Milestone 3: the units
+//
+// These cases go through the checked API directly rather than through the command line, so they see
+// the table, the dimension vector and the conversion law on their own. `grammar_tests.rt` holds the
+// cases that compare text with the Rust fend.
+
+/// The name of a unit error.
+fn unit_error(error: UnitError) -> Vec<u8> {
+    match error {
+        UnitError::DimensionOutOfRange => bytes(b"DimensionOutOfRange"),
+        UnitError::ExponentOutOfRange => bytes(b"ExponentOutOfRange"),
+        UnitError::IncompatibleUnits => bytes(b"IncompatibleUnits"),
+        UnitError::DimensionMismatch => bytes(b"DimensionMismatch"),
+        UnitError::Numeric(inner) => outcome(Err(inner)),
+    }
+}
+
+/// A unit's scale, as fraction text.
+fn scale_of(name: Name) -> Vec<u8> {
+    match crate::units::unit_of(name) {
+        Ok(unit) => fraction(&unit.factor()),
+        Err(error) => unit_error(error),
+    }
+}
+
+/// One of a unit. A case that asked for a name the table lacks would fail here.
+fn one(name: Name) -> Quantity {
+    Quantity::of_unit(name).unwrap()
+}
+
+/// A plain number. A case that asked for a value the constructor refuses would fail here.
+fn plain(value: Num) -> Quantity {
+    Quantity::scalar(value).unwrap()
+}
+
+/// The scale table: every entry is the exact fraction of one SI base unit.
+#[test]
+fn the_scale_table_is_exact() {
+    assert!(scale_of(Name::M) == bytes(b"1"));
+    assert!(scale_of(Name::Meter) == bytes(b"1"));
+    assert!(scale_of(Name::Metre) == bytes(b"1"));
+    assert!(scale_of(Name::Cm) == bytes(b"1/100"));
+    assert!(scale_of(Name::Km) == bytes(b"1000"));
+    assert!(scale_of(Name::Mm) == bytes(b"1/1000"));
+    // 127/5000 m is an inch and 381/1250 m is a foot, both exact.
+    assert!(scale_of(Name::Inch) == bytes(b"127/5000"));
+    assert!(scale_of(Name::Ft) == bytes(b"381/1250"));
+    assert!(scale_of(Name::Foot) == bytes(b"381/1250"));
+    assert!(scale_of(Name::G) == bytes(b"1/1000"));
+    assert!(scale_of(Name::Kg) == bytes(b"1"));
+    assert!(scale_of(Name::S) == bytes(b"1"));
+    assert!(scale_of(Name::Min) == bytes(b"60"));
+    assert!(scale_of(Name::H) == bytes(b"3600"));
+}
+
+/// A length unit is a length and a time unit is a time, so a quotient of them has both exponents.
+#[test]
+fn a_dimension_vector_adds_subtracts_and_scales() {
+    let length = Dimension::length();
+    let time = Dimension::time();
+    let mass = Dimension::mass();
+    assert!(length.is_scalar() == false);
+    assert!(Dimension::scalar().is_scalar());
+    let rate = length.div(time).unwrap();
+    assert!(rate.length_of() == 1);
+    assert!(rate.mass_of() == 0);
+    assert!(rate.time_of() == -1);
+    let squared = rate.pow(2).unwrap();
+    assert!(squared.length_of() == 2);
+    assert!(squared.time_of() == -2);
+    let energy = mass.mul(squared).unwrap();
+    assert!(energy.length_of() == 2);
+    assert!(energy.mass_of() == 1);
+    assert!(energy.time_of() == -2);
+    // A product that would leave the bound is a typed error, not a wrapped exponent.
+    let big = length.pow(32).unwrap();
+    match big.mul(length) {
+        Err(UnitError::DimensionOutOfRange) => {}
+        _ => assert!(false),
+    }
+}
+
+/// A conversion keeps the magnitude and the dimension and changes only the display.
+#[test]
+fn a_conversion_keeps_the_magnitude() {
+    let foot = one(Name::Foot);
+    let feet = foot.dims();
+    let shown = foot.convert(Display::simple(Name::Cm, 1)).unwrap();
+    assert!(fraction(&shown.magnitude()) == bytes(b"381/1250"));
+    assert!(shown.dims().same(feet));
+    // 381/1250 m is 30.48 cm.
+    match shown.display_value() {
+        Ok(value) => assert!(decimal(&value) == bytes(b"30.48")),
+        Err(_) => assert!(false),
+    }
+    // And the same conversion in the other direction: 12 inches are one foot.
+    let inches = one(Name::Inch);
+    let shown = inches.convert(Display::simple(Name::Foot, 1)).unwrap();
+    match shown.display_value() {
+        Ok(value) => assert!(fraction(&value) == bytes(b"1/12")),
+        Err(_) => assert!(false),
+    }
+}
+
+/// A display that a conversion named composes through a product and a quotient, while the
+/// arithmetic's own spelling is unchanged.
+#[test]
+fn a_named_display_composes_through_the_arithmetic() {
+    let metres = one(Name::M);
+    let centimetres = metres.clone().convert(Display::simple(Name::Cm, 1)).unwrap();
+    let millimetres = metres.clone().convert(Display::simple(Name::Mm, 1)).unwrap();
+    // The arithmetic's own product merges one name with itself: `1 cm * 1 cm` is `cm^2`.
+    match one(Name::Cm).mul(one(Name::Cm)) {
+        Ok(product) => match product.display() {
+            Display::Named(factors) => {
+                assert!(factors.len() == 1);
+                assert!(factors[0].name().same(Name::Cm));
+                assert!(factors[0].exponent() == 2);
+            }
+            _ => assert!(false),
+        },
+        Err(_) => assert!(false),
+    }
+    // Composed, the same product is two factors: `(1 m to cm) * (1 m to cm)` is 10000 cm cm.
+    match centimetres.clone().mul_explicit(centimetres.clone()) {
+        Ok(product) => {
+            match product.display_value() {
+                Ok(shown) => assert!(fraction(&shown) == bytes(b"10000")),
+                Err(_) => assert!(false),
+            }
+            match product.display() {
+                Display::Named(factors) => {
+                    assert!(factors.len() == 2);
+                    assert!(factors[0].name().same(Name::Cm));
+                    assert!(factors[0].exponent() == 1);
+                    assert!(factors[1].name().same(Name::Cm));
+                    assert!(factors[1].exponent() == 1);
+                }
+                _ => assert!(false),
+            }
+        }
+        Err(_) => assert!(false),
+    }
+    // A quotient keeps both names even when the dimensions cancel: `(1 m to cm) / (1 m to mm)` is
+    // 0.1 cm / mm, and `(1 m to cm) / (1 m)` is 100 cm / m.
+    match centimetres.clone().div_explicit(millimetres.clone()) {
+        Ok(quotient) => {
+            assert!(quotient.dims().is_scalar());
+            match quotient.display_value() {
+                Ok(shown) => assert!(decimal(&shown) == bytes(b"0.1")),
+                Err(_) => assert!(false),
+            }
+        }
+        Err(_) => assert!(false),
+    }
+    match centimetres.clone().div_explicit(metres.clone()) {
+        Ok(quotient) => match quotient.display() {
+            Display::Named(factors) => {
+                assert!(factors.len() == 2);
+                assert!(factors[0].name().same(Name::Cm));
+                assert!(factors[0].exponent() == 1);
+                assert!(factors[1].name().same(Name::M));
+                assert!(factors[1].exponent() == -1);
+            }
+            _ => assert!(false),
+        },
+        Err(_) => assert!(false),
+    }
+    // The ordinary quotient still answers a plain number when the dimensions cancel.
+    match centimetres.clone().div(metres.clone()) {
+        Ok(quotient) => match quotient.display() {
+            Display::None => assert!(quotient.dims().is_scalar()),
+            _ => assert!(false),
+        },
+        Err(_) => assert!(false),
+    }
+    // A `Base` display has no factor list to compose, so the fallback spelling is the one the
+    // arithmetic itself answers.
+    let base = one(Name::M)
+        .mul(one(Name::S))
+        .unwrap()
+        .mul(one(Name::Kg))
+        .unwrap();
+    match base.display() {
+        Display::Base => {}
+        _ => assert!(false),
+    }
+    match centimetres.clone().mul_explicit(base.clone()) {
+        Ok(product) => match product.display() {
+            Display::Base => {}
+            _ => assert!(false),
+        },
+        Err(_) => assert!(false),
+    }
+}
+
+/// A conversion to another dimension is refused, and a zero is checked like any other value.
+#[test]
+fn an_incompatible_conversion_is_a_typed_error() {
+    match one(Name::M).convert(Display::simple(Name::S, 1)) {
+        Err(UnitError::IncompatibleUnits) => {}
+        _ => assert!(false),
+    }
+    match one(Name::M).convert(Display::simple(Name::M, 2)) {
+        Err(UnitError::IncompatibleUnits) => {}
+        _ => assert!(false),
+    }
+    match plain(Num::zero()).convert(Display::simple(Name::M, 1)) {
+        Err(UnitError::IncompatibleUnits) => {}
+        _ => assert!(false),
+    }
+    // The zero exception is for the right operand of a sum only.
+    assert!(plain(Num::zero()).add(one(Name::M)).is_err());
+    match one(Name::M).add(plain(Num::zero())) {
+        Ok(value) => assert!(value.magnitude().is_zero() == false),
+        Err(_) => assert!(false),
+    }
+    match one(Name::S).sub(plain(Num::zero())) {
+        Ok(value) => assert!(fraction(&value.magnitude()) == bytes(b"1")),
+        Err(_) => assert!(false),
+    }
+    match plain(Num::zero()).sub(one(Name::S)) {
+        Err(UnitError::IncompatibleUnits) => {}
+        _ => assert!(false),
+    }
+}
+
+/// The display is an ordered list of named factors, and a third factor joins it rather than failing.
+#[test]
+fn the_display_is_an_ordered_list_of_factors() {
+    let quotient = Display::simple(Name::Km, 1)
+        .quotient(Display::simple(Name::Hour, 1))
+        .unwrap();
+    match quotient {
+        Display::Named(factors) => {
+            assert!(factors.len() == 2);
+            assert!(factors[0].name().same(Name::Km));
+            assert!(factors[0].exponent() == 1);
+            assert!(factors[1].name().same(Name::Hour));
+            assert!(factors[1].exponent() == -1);
+        }
+        _ => assert!(false),
+    }
+    match Display::simple(Name::Cm, 1).pow(2) {
+        Ok(Display::Named(factors)) => {
+            assert!(factors.len() == 1);
+            assert!(factors[0].exponent() == 2);
+        }
+        _ => assert!(false),
+    }
+    // A third factor is appended in the order it was written, and no factor is merged or dropped.
+    let pair = Display::simple(Name::Cm, 1)
+        .product(Display::simple(Name::G, 1))
+        .unwrap();
+    match pair.product(Display::simple(Name::Min, 1)) {
+        Ok(Display::Named(factors)) => {
+            assert!(factors.len() == 3);
+            assert!(factors[0].name().same(Name::Cm));
+            assert!(factors[1].name().same(Name::G));
+            assert!(factors[2].name().same(Name::Min));
+        }
+        _ => assert!(false),
+    }
+    // A quotient negates each of the divisor's factors, so the scale is the product of the powered
+    // factors and not a division by an inverted one: `km/h` is 1000/3600.
+    let rate = Display::simple(Name::Km, 1)
+        .quotient(Display::simple(Name::Hour, 1))
+        .unwrap();
+    match rate.factor() {
+        Ok(value) => assert!(fraction(&value) == bytes(b"5/18")),
+        Err(_) => assert!(false),
+    }
+    // Three factors from three dimensions: `cm g / min` is (1/100)(1/1000)(1/60) = 1/6000000.
+    let mixed = Display::simple(Name::Cm, 1)
+        .product(Display::simple(Name::G, 1))
+        .unwrap()
+        .quotient(Display::simple(Name::Min, 1))
+        .unwrap();
+    match mixed.factor() {
+        Ok(value) => assert!(fraction(&value) == bytes(b"1/6000000")),
+        Err(_) => assert!(false),
+    }
+}
+
+/// The scale of a compound display is computed through its primes, so cancelling factors cancel
+/// before any powered fraction is formed.
+#[test]
+fn a_compound_display_scale_cancels_primes() {
+    // `(km*mm)^7` is `(1000 * 1/1000)^7`, which is one.
+    let cancelling = Display::simple(Name::Km, 7)
+        .product(Display::simple(Name::Mm, 7))
+        .unwrap();
+    match cancelling.factor() {
+        Ok(value) => assert!(fraction(&value) == bytes(b"1")),
+        Err(_) => assert!(false),
+    }
+    // A scale that really is above the bound is still refused.
+    match Display::simple(Name::Km, 7).factor() {
+        Err(UnitError::Numeric(NumError::OutOfRange)) => {}
+        _ => assert!(false),
+    }
+    // `min/h` is 60/3600 = 1/60, and `inch/ft` is (127/5000)/(381/1250) = 1/12.
+    let rate = Display::simple(Name::Min, 1)
+        .quotient(Display::simple(Name::Hour, 1))
+        .unwrap();
+    match rate.factor() {
+        Ok(value) => assert!(fraction(&value) == bytes(b"1/60")),
+        Err(_) => assert!(false),
+    }
+    let lengths = Display::simple(Name::Inch, 1)
+        .quotient(Display::simple(Name::Ft, 1))
+        .unwrap();
+    match lengths.factor() {
+        Ok(value) => assert!(fraction(&value) == bytes(b"1/12")),
+        Err(_) => assert!(false),
+    }
+}
+
+/// An exponent outside the display bound is refused rather than wrapped.
+#[test]
+fn a_display_exponent_is_bounded() {
+    match Display::simple(Name::Cm, 33).dims() {
+        Err(UnitError::ExponentOutOfRange) => {}
+        _ => assert!(false),
+    }
+    match Display::simple(Name::Cm, -33).factor() {
+        Err(UnitError::ExponentOutOfRange) => {}
+        _ => assert!(false),
+    }
+}

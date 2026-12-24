@@ -1,0 +1,162 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Regex ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.sd.specs.Regex use
+    Caps, Instr, accepts-append, at-instr, checked-append, none-slots, ordered-span, set-slot,
+    span-of, target-in, valid-code, valid-from, valid-instr, accept, jump, save
+from native.Bool use leb-eq-true_iff, ltb-eq-true_iff
+from RattleGenerated.Prelude use Option, Some
+from native.List use length, length-append
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## What the specification's types say
+--
+-- `specs/Regex.antt` names the instruction set, the ordered walk over it, the three outcomes and the
+-- checked append. These are the facts about those pieces that hold without walking a bytecode: a
+-- capture set has the slots it was given, writing one of them keeps the rest, an append that is
+-- checked against a cap keeps the output inside it and does exactly what its check decided, a code
+-- the validity check accepts has every instruction read against the whole code, and the wrapping
+-- sum the engine adds its lengths with is the specification's sum below the top of a `usize`. Those
+-- are the facts the contracts in `src/regex` stand on.
+
+-- A capture set of `n` written slots has `n` slots.
+pub none-slots-length : (n : ℕ) → length (none-slots n) ≡ n
+unfolding none-slots length
+none-slots-length zero = refl
+none-slots-length (suc k) = ap suc (none-slots-length k)
+
+-- Writing a slot that the set has leaves it as long as it was, which is what lets a walk write a
+-- capture without changing the shape of the set.
+pub set-slot-length :
+    (k : ℕ) (v : Option ℕ) (caps : Caps) → k < length caps → length (set-slot k v caps) ≡ length caps
+unfolding set-slot length
+set-slot-length zero v [] fits = absurd (omega fits)
+set-slot-length zero v (x ∷ xs) fits = refl
+set-slot-length (suc k) v [] fits = absurd (omega fits)
+set-slot-length (suc k) v (x ∷ xs) fits = ap suc (set-slot-length k v xs (omega fits))
+
+-- And writing a slot the set does not have changes nothing at all, which is the other half of the
+-- engine's `set_slot`: the walk may name a slot that a match never had, and the set it names it in
+-- then stays as it was.
+pub set-slot-out : (k : ℕ) (v : Option ℕ) (caps : Caps) → length caps ≤ k → set-slot k v caps ≡ caps
+unfolding set-slot length
+set-slot-out zero v [] fits = refl
+set-slot-out zero v (x ∷ xs) fits = absurd (omega fits)
+set-slot-out (suc k) v [] fits = refl
+set-slot-out (suc k) v (x ∷ xs) fits = ap (λ t. x ∷ t) (set-slot-out k v xs (omega fits))
+
+-- An append that is checked against a cap leaves the output no longer than the cap, which is the
+-- "checked growth" the engine's `append_within` relies on: the output never passes its cap, not
+-- even for a moment.
+pub checked-append-within :
+    (cap : ℕ) (out bytes : List ℕ) → length out ≤ cap
+    → length (checked-append cap out bytes) ≤ cap
+unfolding checked-append
+checked-append-within cap out bytes fits = grind (length-append out bytes)
+
+-- An append that is accepted appends: the checked append of a pair its check passes is the output
+-- followed by those bytes. This is the specification's half of `append_within`'s `appends` clause,
+-- and what says the bytes an engine wrote are the bytes a caller named.
+pub checked-append-accepted :
+    (cap : ℕ) (out bytes : List ℕ) → accepts-append cap out bytes ≡ true
+    → checked-append cap out bytes ≡ out ++ bytes
+unfolding checked-append accepts-append
+checked-append-accepted cap out bytes ok = grind only (ok)
+
+-- An append its check refuses leaves the output as it was: the other half, and the reason a run that
+-- would pass its cap stops instead of copying. This is the specification's half of
+-- `append_within`'s `refused` clause.
+pub checked-append-refused :
+    (cap : ℕ) (out bytes : List ℕ) → accepts-append cap out bytes ≡ false
+    → checked-append cap out bytes ≡ out
+unfolding checked-append accepts-append
+checked-append-refused cap out bytes ok = grind only (ok)
+
+-- The empty code is valid, which is where the emitter starts: every code it grows from there is
+-- checked instruction by instruction.
+pub valid-code-empty : valid-code [] ≡ true
+unfolding valid-code valid-from
+valid-code-empty = refl
+
+-- A jump or split target that `valid-code` accepts is a position the code has, which is what makes
+-- the lookups in a walk answer inside the code they answer from.
+pub target-in-bounds : (code : List Instr) (k : ℕ) → target-in code k ≡ true → k < length code
+unfolding target-in
+target-in-bounds code k ok = (ltb-eq-true_iff k (length code)).0 ok
+
+-- A span the specification reports is ordered: its start is at or before its end, whatever slots it
+-- was made from. This is the shape `captured` checks in the engine before it copies bytes, and the
+-- shape a replacement needs to name a run of the unit at all.
+pub span-ordered : (caps : Caps) (g lo hi : ℕ) → span-of caps g ≡ Some (lo, hi) → lo ≤ hi
+unfolding span-of ordered-span
+span-ordered caps g lo hi is = grind
+
+-- An instruction that `valid-from` accepts is one `valid-instr` accepts against the same whole
+-- code, wherever in the code it stands. This is what makes the check "every jump lands inside the
+-- code" a statement about every instruction and not only about the first: the code the check reads
+-- an instruction against is carried down the list rather than narrowed to the suffix it heads.
+pub valid-from-at :
+    (whole code : List Instr) (pc : ℕ) (i : Instr)
+    → at-instr code pc ≡ Some i
+    → valid-from whole code ≡ true
+    → valid-instr whole i ≡ true
+unfolding at-instr valid-from
+valid-from-at whole [] pc i at ok = grind
+valid-from-at whole (x ∷ xs) zero i at ok = grind
+valid-from-at whole (x ∷ xs) (suc k) i at ok = valid-from-at whole xs k i at (grind only (ok))
+
+-- The same, for the whole code, which is how a walk reads it.
+pub valid-code-at :
+    (code : List Instr) (pc : ℕ) (i : Instr)
+    → at-instr code pc ≡ Some i
+    → valid-code code ≡ true
+    → valid-instr code i ≡ true
+unfolding valid-code
+valid-code-at code pc i at ok = valid-from-at code code pc i at ok
+
+-- A code whose second instruction jumps to its end: the target is a position of the whole code,
+-- and is not a position of the two instructions that follow it. The check reads the whole code, so
+-- this is valid, which is the way a forward jump -- a loop's continuation -- is written. A check
+-- that narrowed each instruction to the suffix it heads would refuse it.
+pub valid-code-forward-jump : valid-code [ save 0, jump 2, accept ] ≡ true
+unfolding valid-code valid-from valid-instr target-in
+valid-code-forward-jump = grind
+
+-- ## The engine's sum and the specification's
+--
+-- `append_within` compares a wrapping sum, because a `usize` has a top; the specification adds two
+-- lengths. Below the top of a `usize` the two are the same number, and that is what these two make
+-- explicit: a sum with room left is a sum, and the comparison the engine makes is the one
+-- `accepts-append` makes. The bound is a hypothesis and not a theorem, because the caps that make
+-- it true -- a unit of at most 8 MiB and an output of at most 64 MiB -- are properties of the
+-- callers of `append_within`, and no clause here states them of the buffer it is handed.
+
+-- A sum that stays below the top of a `usize` survives its wrap.
+pub wrapped-sum-is-sum :
+    (a b : ℕ) → a + b < 18446744073709551616 → (a + b) % 18446744073709551616 ≡ a + b
+wrapped-sum-is-sum a b small = mod-eq_of_lt small
+
+-- What the engine's checked append accepts, the specification's check accepts too, whenever the
+-- lengths it compares are below the top of a `usize`.
+pub accepts-sum-agrees :
+    (cap : ℕ) (out bytes : List ℕ) → length out + length bytes < 18446744073709551616
+    → accepts-append cap out bytes ≡ true
+    → (length out + length bytes) % 18446744073709551616 ≤ cap
+unfolding accepts-append
+accepts-sum-agrees cap out bytes small ok =
+    grind only (wrapped-sum-is-sum (length out) (length bytes) small, ok,
+      leb-eq-true_iff (length out + length bytes) cap)
+
+-- And the other way: a pair the specification accepts is one the engine's sum takes.
+pub accepts-sum-agrees-back :
+    (cap : ℕ) (out bytes : List ℕ) → length out + length bytes < 18446744073709551616
+    → (length out + length bytes) % 18446744073709551616 ≤ cap
+    → accepts-append cap out bytes ≡ true
+unfolding accepts-append
+accepts-sum-agrees-back cap out bytes small fits =
+    grind only (wrapped-sum-is-sum (length out) (length bytes) small, fits,
+      leb-eq-true_iff (length out + length bytes) cap)

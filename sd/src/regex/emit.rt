@@ -1,0 +1,333 @@
+#![dialect(Rattle)]
+
+//! The compiler: a tree becomes code that `program::valid` accepts.
+//!
+//! Each node compiles to a fragment, and a fragment's unfinished jumps are its *holes*: word
+//! indices whose target the caller fills once it knows where the fragment continues. A sequence
+//! patches each child's holes to the next child; an alternation patches the branches' holes to the
+//! end; and the whole program is `Save(0)`, the root, `Save(1)`, `Match`, so a match has the whole
+//! span in the first two slots.
+//!
+//! The greedy way is always the first way of a split: `?` splits to its body before its
+//! continuation, `*` splits back into its body before continuing, and `+` is its body followed by
+//! the same greedy split. A split's second word is therefore where the lower-priority way starts,
+//! and the loop back to a repetition's split is a jump target like any other.
+
+use crate::regex::parse::{
+    problem, quant_at, Kind, Node, Quant, Tree, FLAG_CONSUMING, FLAG_NULLABLE,
+};
+use crate::regex::program::{
+    back, first_arg, mul, opcode, step, sum, valid, word, PKind, Problem, Program, MAX_CODE,
+    MAX_GROUPS, MAX_WORDS, OP_ANY, OP_BYTE, OP_CLASS, OP_END, OP_JUMP, OP_MATCH, OP_SAVE, OP_SPLIT,
+    OP_START,
+};
+
+/// Appends one instruction, when the code has room for it, and gives its `pc`.
+#[total]
+fn place(code: &mut Vec<usize>, op: usize, arg: usize, other: usize) -> Result<usize, Problem> {
+    let at = code.len();
+    if sum(at, 2) > MAX_WORDS {
+        return Err(problem(at, at, PKind::TooManyInstructions));
+    }
+    code.push(word(op, arg));
+    code.push(other);
+    Ok(at)
+}
+
+/// Fills a first word's jump target.
+#[total]
+fn patch(code: &mut Vec<usize>, at: usize, target: usize) {
+    if at < code.len() {
+        let Some(&first) = code.get(at) else {
+            return;
+        };
+        code[at] = word(opcode(first), target);
+    }
+}
+
+/// Fills whichever word a hole names: a first word keeps its opcode, and a second word, which is
+/// the other way of a split, holds the target alone.
+#[total]
+fn patch_hole(code: &mut Vec<usize>, at: usize, target: usize) {
+    if at >= code.len() {
+        return;
+    }
+    if at % 2 == 0 {
+        patch(code, at, target);
+    } else {
+        code[at] = target;
+    }
+}
+
+/// Fills a second word: the second half of a split, which is where its other way starts.
+#[total]
+fn patch_second(code: &mut Vec<usize>, at: usize, target: usize) {
+    let second = step(at);
+    if second < code.len() {
+        code[second] = target;
+    }
+}
+
+/// Fills every hole in a list with one target.
+#[total]
+fn patch_all(code: &mut Vec<usize>, holes: &[usize], target: usize) {
+    let mut k: usize = 0;
+    while k < holes.len() {
+        let Some(&at) = holes.get(k) else {
+            break;
+        };
+        patch_hole(code, at, target);
+        k += 1;
+    }
+}
+
+/// Emits one node, and gives the `pc` where its code starts.
+#[total]
+fn emit_node(
+    tree: &Tree,
+    code: &mut Vec<usize>,
+    index: usize,
+    holes: &mut Vec<usize>,
+    fuel: usize,
+) -> Result<usize, Problem> {
+    let at = code.len();
+    if fuel == 0 {
+        return Err(problem(at, at, PKind::TooDeep));
+    }
+    let Some(node) = tree.nodes.get(index) else {
+        return Err(problem(at, at, PKind::TooDeep));
+    };
+    let next_fuel = fuel - 1;
+    if node.kind == Kind::Empty {
+        return Ok(at);
+    }
+    if node.kind == Kind::Byte {
+        return place(code, OP_BYTE, node.a, 0);
+    }
+    if node.kind == Kind::Run {
+        let start = node.a;
+        let count = node.b;
+        let mut k: usize = 0;
+        while k < count {
+            let Some(&byte) = tree.bytes.get(sum(start, k)) else {
+                break;
+            };
+            place(code, OP_BYTE, byte as usize, 0)?;
+            k += 1;
+        }
+        return Ok(at);
+    }
+    if node.kind == Kind::Class {
+        return place(code, OP_CLASS, node.a, 0);
+    }
+    if node.kind == Kind::Any {
+        return place(code, OP_ANY, 0, 0);
+    }
+    if node.kind == Kind::Start {
+        return place(code, OP_START, 0, 0);
+    }
+    if node.kind == Kind::End {
+        return place(code, OP_END, 0, 0);
+    }
+    if node.kind == Kind::Cat {
+        return emit_sequence(tree, code, node, holes, next_fuel);
+    }
+    if node.kind == Kind::Alt {
+        return emit_alternation(tree, code, node.a, node.b, holes, next_fuel);
+    }
+    if node.kind == Kind::Group {
+        let number = node.a;
+        place(code, OP_SAVE, mul(number, 2), 0)?;
+        let mut inner: Vec<usize> = Vec::new();
+        emit_node(tree, code, node.b, &mut inner, next_fuel)?;
+        let end = code.len();
+        patch_all(code, inner.as_slice(), end);
+        place(code, OP_SAVE, sum(mul(number, 2), 1), 0)?;
+        return Ok(at);
+    }
+    // A repetition, whose quantifier is the node's `a`.
+    let body = node.b;
+    let kind = quant_at(node);
+    if kind == Quant::Maybe {
+        let split = place(code, OP_SPLIT, 0, 0)?;
+        patch(code, split, code.len());
+        let mut inner: Vec<usize> = Vec::new();
+        emit_node(tree, code, body, &mut inner, next_fuel)?;
+        let end = code.len();
+        patch_all(code, inner.as_slice(), end);
+        let after = code.len();
+        patch_second(code, split, after);
+        return Ok(at);
+    }
+    if kind == Quant::Star {
+        // `x*` is a split before the body, and a jump back to that split after it: the body's own
+        // unfinished jumps continue at the jump.
+        let split = place(code, OP_SPLIT, 0, 0)?;
+        patch(code, split, sum(split, 2));
+        let mut inner: Vec<usize> = Vec::new();
+        emit_node(tree, code, body, &mut inner, next_fuel)?;
+        let back_at = code.len();
+        patch_all(code, inner.as_slice(), back_at);
+        place(code, OP_JUMP, split, 0)?;
+        holes.push(step(split));
+        return Ok(split);
+    }
+    let start = code.len();
+    let mut inner: Vec<usize> = Vec::new();
+    emit_node(tree, code, body, &mut inner, next_fuel)?;
+    let split = place(code, OP_SPLIT, start, 0)?;
+    patch_all(code, inner.as_slice(), split);
+    holes.push(step(split));
+    Ok(start)
+}
+
+/// Emits a concatenation: each child continues where the next one starts.
+#[total]
+fn emit_sequence(
+    tree: &Tree,
+    code: &mut Vec<usize>,
+    node: &Node,
+    holes: &mut Vec<usize>,
+    fuel: usize,
+) -> Result<usize, Problem> {
+    let at = code.len();
+    if fuel == 0 {
+        return Err(problem(at, at, PKind::TooDeep));
+    }
+    let start = node.a;
+    let count = node.b;
+    let mut k: usize = 0;
+    while k < count {
+        let Some(&kid) = tree.kids.get(sum(start, k)) else {
+            break;
+        };
+        let end = code.len();
+        patch_all(code, holes.as_slice(), end);
+        holes.clear();
+        emit_node(tree, code, kid, holes, fuel - 1)?;
+        k += 1;
+    }
+    Ok(at)
+}
+
+/// Emits an alternation: a chain of splits, each preferring the branch before it.
+#[total]
+fn emit_alternation(
+    tree: &Tree,
+    code: &mut Vec<usize>,
+    start: usize,
+    count: usize,
+    holes: &mut Vec<usize>,
+    fuel: usize,
+) -> Result<usize, Problem> {
+    let at = code.len();
+    if count == 0 {
+        return Ok(at);
+    }
+    if fuel == 0 {
+        return Err(problem(at, at, PKind::TooDeep));
+    }
+    let next_fuel = fuel - 1;
+    if count == 1 {
+        let Some(&only) = tree.kids.get(start) else {
+            return Ok(at);
+        };
+        return emit_node(tree, code, only, holes, next_fuel);
+    }
+    let split = place(code, OP_SPLIT, 0, 0)?;
+    let here = code.len();
+    patch(code, split, here);
+    let Some(&first) = tree.kids.get(start) else {
+        return Ok(at);
+    };
+    let mut first_holes: Vec<usize> = Vec::new();
+    emit_node(tree, code, first, &mut first_holes, next_fuel)?;
+    let jump = place(code, OP_JUMP, 0, 0)?;
+    let second_start = code.len();
+    patch_second(code, split, second_start);
+    let mut rest_holes: Vec<usize> = Vec::new();
+    emit_alternation(tree, code, step(start), back(count, 1), &mut rest_holes, next_fuel)?;
+    let end = code.len();
+    patch_all(code, first_holes.as_slice(), end);
+    patch(code, jump, end);
+    let mut k: usize = 0;
+    while k < rest_holes.len() {
+        let Some(&hole) = rest_holes.get(k) else {
+            break;
+        };
+        holes.push(hole);
+        k += 1;
+    }
+    Ok(split)
+}
+
+/// Compiles a parsed pattern, and checks the result against the caps: the code is at most
+/// `MAX_CODE` instructions, and every jump, slot and class index lands where it should.
+///
+/// The clause hands those caps on to the caller: the program this returns is one `valid` accepted,
+/// so its code is at most `MAX_WORDS` words and it has at most `MAX_GROUPS` groups. `compile` in
+/// `regex.rt` passes the clause on again, so the run that compiles a pattern knows how long a code
+/// it may have before it walks one.
+#[total]
+pub fn compile(tree: &Tree, multiline: bool, dotall: bool) -> Result<Program, Problem>
+    ensures bounds {
+        elim result [
+          | Ok program ↦
+              length program.code ≤ types.regex-program-MAX_WORDS
+              × program.groups ≤ types.regex-program-MAX_GROUPS
+          | Err _ ↦ ⊤ ]
+    }
+{
+    if tree.groups > MAX_GROUPS {
+        return Err(problem(0, 0, PKind::TooManyGroups));
+    }
+    let mut code: Vec<usize> = Vec::new();
+    let mut classes: Vec<u32> = Vec::new();
+    classes.extend_from_slice(tree.classes.as_slice());
+    let mut names: Vec<u8> = Vec::new();
+    names.extend_from_slice(tree.names.as_slice());
+    place(&mut code, OP_SAVE, 0, 0)?;
+    let mut holes: Vec<usize> = Vec::new();
+    emit_node(tree, &mut code, tree.root, &mut holes, MAX_CODE)?;
+    let end = code.len();
+    patch_all(&mut code, holes.as_slice(), end);
+    holes.clear();
+    place(&mut code, OP_SAVE, 1, 0)?;
+    place(&mut code, OP_MATCH, 0, 0)?;
+    if code.len() > MAX_WORDS {
+        return Err(problem(0, 0, PKind::TooManyInstructions));
+    }
+    let program = Program {
+        code,
+        classes,
+        names,
+        groups: tree.groups,
+        multiline,
+        dotall,
+    };
+    if !valid(&program) {
+        return Err(problem(0, 0, PKind::TooManyInstructions));
+    }
+    Ok(program)
+}
+
+/// The first word's argument of an instruction, for the tests.
+#[total]
+pub fn argument(code: &[usize], pc: usize) -> usize {
+    match code.get(pc) {
+        Some(&first) => first_arg(first),
+        None => 0,
+    }
+}
+
+/// The flags a node carries, for the tests.
+#[total]
+pub fn nullable(node: &Node) -> bool {
+    (node.flags & FLAG_NULLABLE) != 0
+}
+
+/// Whether a node consumes a byte, for the tests.
+#[total]
+pub fn consuming(node: &Node) -> bool {
+    (node.flags & FLAG_CONSUMING) != 0
+}

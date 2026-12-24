@@ -1,0 +1,17 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_test")
+
+# The `fend` program: `src/main.rt`, with the number core in `src/number.rt` and the exact
+# formatting in `src/format.rt`.
+rattle_binary(
+    name = "fend",
+    deps = [
+        "@rattle//library/std",
+    ],
+)
+
+# The crate's `#[test]` functions, run by `bazel test //:fend_test`.
+rattle_test(
+    name = "fend_test",
+    crate = ":fend",
+    size = "small",
+)

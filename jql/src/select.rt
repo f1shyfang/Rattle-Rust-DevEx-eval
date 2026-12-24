@@ -1,0 +1,704 @@
+#![dialect(Rust)]
+
+//! The bounded selector: it applies a [`crate::query::Query`] to a [`Document`] without copying a
+//! single subtree.
+//!
+//! # What a selection is
+//!
+//! A selection is one [`View`] per path, in the order the query wrote them. A view is either
+//!
+//! - [`View::Source`], a [`NodeId`] of the document, which names a value where it already lives; or
+//! - [`View::Synthetic`], a vector of source ids that a multi-index selector or a range made.
+//!
+//! Every id in either case belongs to the document, so a view stays valid for as long as the
+//! document does, and rendering a view never copies a value. A synthetic array is the only thing a
+//! selection allocates, and it holds ids rather than values.
+//!
+//! # The steps
+//!
+//! - A key step looks the decoded key up in an object and answers its value, or refuses with
+//!   [`SelectError::KeyNotFound`], whose message shortens a long parent the way the oracle does.
+//!   A key step on a synthetic array is [`SelectError::InvalidObject`] with that array's text.
+//! - A single index answers the element itself. A multi-index answers the array of its elements in
+//!   the order written, so a repeated index is repeated in the answer. Both report a bad index as
+//!   [`SelectError::IndexOutOfBounds`], and so does an index step on a value that is not an array:
+//!   the oracle gives the two the same diagnostic.
+//! - A range always answers an array. It refuses a parent that is not an array with
+//!   [`SelectError::InvalidArray`], which is the oracle's wrong-type diagnostic for a range. An
+//!   empty array answers `[]` without looking at the bounds, which is why `[4:]` on `[]` succeeds.
+//!   Otherwise both endpoints are checked against the array's length before any arithmetic, a
+//!   start past the end reverses the order, and an absent end is the last element.
+//!
+//! A step may follow a synthetic array, so `[0,2][1]` indexes the selected pair and `[0:2][1:1]`
+//! ranges over the selected triple. Only a key step needs the parent's own value, which a
+//! synthetic array renders as the JSON array it stands for.
+//!
+//! # Bounds
+//!
+//! [`MAX_SELECTED`] ids may be created by the whole query, counting every synthetic array the
+//! evaluation makes, including one that a later step replaces. The budget is checked before the
+//! vector that would hold them grows, so a query cannot ask for more memory than the cap allows,
+//! and a chain of ranges is bounded by the same total rather than one array's length.
+//!
+//! # Diagnostics
+//!
+//! [`diagnostic`] renders an error's message inside a byte budget. A parent value is written in
+//! the compact layout, which is what the oracle prints, and [`KeyNotFound`](SelectError::KeyNotFound)
+//! shortens a parent of 19 bytes or more to its first seven bytes, ` ... `, and its last seven. A
+//! cut that would split a UTF-8 character moves inward instead, where the oracle panics, and a
+//! parent too large for the budget is written as a bounded prefix and ` ... `.
+//!
+//! The budget covers the whole diagnosis as it is emitted, the LF that the command line writes
+//! after it included, so a message can be larger than the limit only if the fixed text around the
+//! parent already is: the parent takes what the prefixes, the suffixes and that LF leave. A parent
+//! that does not fit is a bounded prefix, and its ` ... ` marker gives way when the room left is
+//! smaller than the marker itself, so the message still cannot pass the limit. A selection can
+//! name a parent far larger than the limit — a synthetic array repeats the same big value once per
+//! index — which is what makes the reservation the thing that holds the bound.
+
+use crate::bounds;
+use crate::json::{Document, Node, NodeId};
+use crate::query::{Path, Query, Step};
+use crate::render::{RenderError, Renderer, Style};
+
+/// The most ids that one query may create: 1 048 576.
+pub const MAX_SELECTED: usize = bounds::MAX_SELECTED;
+
+/// A selected view: a source value, or the array of source values that a step selected.
+pub enum View {
+    /// A node of the document, which the selection borrows.
+    Source(NodeId),
+    /// The array of source nodes that a multi-index or a range selected, in order.
+    Synthetic(Vec<NodeId>),
+}
+
+/// One selection: its views, one per path of the query, in order.
+pub struct Selection {
+    pub views: Vec<View>,
+}
+
+impl Selection {
+    /// The text of the single selected value, when it is a string: what `--raw-string` prints.
+    ///
+    /// A group of several paths is an array, and so is an array of selected elements, so neither
+    /// has text of its own.
+    pub fn raw_text<'a>(&'a self, document: &'a Document) -> Option<&'a str> {
+        if self.views.len() != 1 {
+            return None;
+        }
+        match &self.views[0] {
+            View::Source(id) => match document.get(*id) {
+                Some(Node::Str(text)) => Some(text),
+                _ => None,
+            },
+            View::Synthetic(_) => None,
+        }
+    }
+}
+
+/// Why a selection stopped.
+pub enum SelectError {
+    /// An object has no member with this decoded key.
+    KeyNotFound {
+        key: String,
+        parent: View,
+    },
+    /// An index is past the end of its array, or the parent is not an array at all.
+    IndexOutOfBounds {
+        index: usize,
+        parent: View,
+    },
+    /// A range was applied to a value that is not an array.
+    InvalidArray(View),
+    /// A key was applied to a value that is not an object.
+    InvalidObject(View),
+    /// A range endpoint is past the end of a non-empty array.
+    RangeOutOfBounds {
+        start: usize,
+        end: usize,
+        parent: View,
+    },
+    /// The query would create more than [`MAX_SELECTED`] ids.
+    TooManySelected,
+}
+
+/// Applies every path of `query` to the root of `document`, in order.
+pub fn select(document: &Document, query: &Query) -> Result<Selection, SelectError> {
+    let mut made: usize = 0;
+    let mut views: Vec<View> = Vec::new();
+    let mut index = 0;
+    while index < query.paths.len() {
+        views.push(path(document, &query.paths[index], &mut made)?);
+        index += 1;
+    }
+    Ok(Selection { views: views })
+}
+
+/// Applies one path from the root, step by step.
+fn path(document: &Document, path: &Path, made: &mut usize) -> Result<View, SelectError> {
+    let mut view = View::Source(document.root());
+    let mut index = 0;
+    while index < path.steps.len() {
+        view = apply(document, view, &path.steps[index], made)?;
+        index += 1;
+    }
+    Ok(view)
+}
+
+/// Applies one step to a view.
+fn apply(
+    document: &Document,
+    view: View,
+    step: &Step,
+    made: &mut usize,
+) -> Result<View, SelectError> {
+    match step {
+        Step::Key(key) => key_step(document, view, key),
+        Step::Index(index) => index_step(document, view, *index),
+        Step::Indexes(indexes) => indexes_step(document, view, indexes, made),
+        Step::Range { start, end } => range_step(document, view, *start, *end, made),
+    }
+}
+
+/// What kind of value a view is, for a diagnostic.
+fn kind(document: &Document, view: &View) -> &'static str {
+    match view {
+        View::Synthetic(_) => "array",
+        View::Source(id) => match document.get(*id) {
+            Some(node) => node.kind(),
+            // A view only ever holds an id of its document, so this is not reachable.
+            None => "unknown",
+        },
+    }
+}
+
+/// Charges `count` ids against the shared budget, before anything that would hold them grows.
+///
+/// `bounds::selection_fits` says whether the whole budget still holds and `bounds::selected` gives
+/// the total after it, so the selector can neither pass the cap nor wrap.
+fn charge(made: &mut usize, count: usize) -> Result<(), SelectError> {
+    if !bounds::selection_fits(*made, count) {
+        return Err(SelectError::TooManySelected);
+    }
+    *made = bounds::selected(*made, count);
+    Ok(())
+}
+
+/// A key step: the member's value, compared by its decoded key.
+fn key_step(document: &Document, view: View, key: &str) -> Result<View, SelectError> {
+    let id = match view {
+        View::Source(id) => id,
+        View::Synthetic(ids) => return Err(SelectError::InvalidObject(View::Synthetic(ids))),
+    };
+    let members = match document.get(id) {
+        Some(Node::Object(members)) => members,
+        _ => return Err(SelectError::InvalidObject(View::Source(id))),
+    };
+    // The lookup is the document's own, so the key it compares is the decoded one it holds.
+    match document.member_index(id, key) {
+        Some(index) => match members.get(index) {
+            Some(member) => Ok(View::Source(member.1)),
+            // `member_index` answers an index of this object, so the member is there.
+            None => Err(SelectError::KeyNotFound { key: owned_key(key), parent: View::Source(id) }),
+        },
+        None => Err(SelectError::KeyNotFound { key: owned_key(key), parent: View::Source(id) }),
+    }
+}
+
+/// A copy of a key, for the diagnostic that names it.
+fn owned_key(key: &str) -> String {
+    let mut owned = String::new();
+    owned.push_str(key);
+    owned
+}
+
+/// A single-index step: the element itself.
+fn index_step(document: &Document, view: View, index: usize) -> Result<View, SelectError> {
+    match view {
+        View::Synthetic(ids) => {
+            if !bounds::within(index, ids.len()) {
+                return Err(SelectError::IndexOutOfBounds {
+                    index: index,
+                    parent: View::Synthetic(ids),
+                });
+            }
+            match ids.get(index) {
+                Some(&id) => Ok(View::Source(id)),
+                // `within` says the index is inside, so the element is there.
+                None => Err(SelectError::IndexOutOfBounds {
+                    index: index,
+                    parent: View::Synthetic(ids),
+                }),
+            }
+        }
+        View::Source(id) => {
+            let elements = match document.get(id) {
+                Some(Node::Array(elements)) => elements,
+                // A value that is not an array is the same diagnostic as an index past the end.
+                _ => {
+                    return Err(SelectError::IndexOutOfBounds {
+                        index: index,
+                        parent: View::Source(id),
+                    })
+                }
+            };
+            if !bounds::within(index, elements.len()) {
+                return Err(SelectError::IndexOutOfBounds {
+                    index: index,
+                    parent: View::Source(id),
+                });
+            }
+            match elements.get(index) {
+                Some(&element) => Ok(View::Source(element)),
+                None => Err(SelectError::IndexOutOfBounds {
+                    index: index,
+                    parent: View::Source(id),
+                }),
+            }
+        }
+    }
+}
+
+/// A multi-index step: an array of the elements, in the order written, repeats included.
+fn indexes_step(
+    document: &Document,
+    view: View,
+    indexes: &Vec<usize>,
+    made: &mut usize,
+) -> Result<View, SelectError> {
+    match view {
+        View::Synthetic(ids) => {
+            let count = ids.len();
+            let mut at = 0;
+            while at < indexes.len() {
+                if !bounds::within(indexes[at], count) {
+                    return Err(SelectError::IndexOutOfBounds {
+                        index: indexes[at],
+                        parent: View::Synthetic(ids),
+                    });
+                }
+                at += 1;
+            }
+            charge(made, indexes.len())?;
+            let mut selected: Vec<NodeId> = Vec::new();
+            at = 0;
+            while at < indexes.len() {
+                match ids.get(indexes[at]) {
+                    Some(&id) => selected.push(id),
+                    None => {
+                        return Err(SelectError::IndexOutOfBounds {
+                            index: indexes[at],
+                            parent: View::Synthetic(ids),
+                        })
+                    }
+                }
+                at += 1;
+            }
+            Ok(View::Synthetic(selected))
+        }
+        View::Source(id) => {
+            let elements = match document.get(id) {
+                Some(Node::Array(elements)) => elements,
+                _ => {
+                    return Err(SelectError::IndexOutOfBounds {
+                        index: first_index(indexes),
+                        parent: View::Source(id),
+                    })
+                }
+            };
+            let count = elements.len();
+            let mut at = 0;
+            while at < indexes.len() {
+                if !bounds::within(indexes[at], count) {
+                    return Err(SelectError::IndexOutOfBounds {
+                        index: indexes[at],
+                        parent: View::Source(id),
+                    });
+                }
+                at += 1;
+            }
+            charge(made, indexes.len())?;
+            let mut selected: Vec<NodeId> = Vec::new();
+            at = 0;
+            while at < indexes.len() {
+                match elements.get(indexes[at]) {
+                    Some(&element) => selected.push(element),
+                    None => {
+                        return Err(SelectError::IndexOutOfBounds {
+                            index: indexes[at],
+                            parent: View::Source(id),
+                        })
+                    }
+                }
+                at += 1;
+            }
+            Ok(View::Synthetic(selected))
+        }
+    }
+}
+
+/// The index that a non-array parent is reported with, which a query always wrote at least one of.
+fn first_index(indexes: &Vec<usize>) -> usize {
+    match indexes.first() {
+        Some(&index) => index,
+        None => 0,
+    }
+}
+
+/// How many entries the range's array holds, or `None` when the view is not an array.
+///
+/// The two read paths below share this much: which entries are read comes from
+/// `bounds::span_down` or `bounds::span_up`, whose contracts put every step inside the span.
+fn range_count(document: &Document, view: &View) -> Option<usize> {
+    match view {
+        View::Synthetic(ids) => Some(ids.len()),
+        View::Source(id) => match document.get(*id) {
+            Some(Node::Array(elements)) => Some(elements.len()),
+            _ => None,
+        },
+    }
+}
+
+/// The endpoints a range names in an array of `count` entries, or `None` for an empty array.
+fn boundaries(start: Option<usize>, end: Option<usize>, count: usize) -> Option<(usize, usize)> {
+    if count == 0 {
+        return None;
+    }
+    let first = match start {
+        Some(bound) => bound,
+        None => 0,
+    };
+    let last = match end {
+        Some(bound) => bound,
+        None => match count.checked_sub(1) {
+            Some(rest) => rest,
+            // A positive length always has a last entry, so this is not reached.
+            None => 0,
+        },
+    };
+    Some((first, last))
+}
+
+/// A range step: always an array, in the order the bounds name.
+///
+/// An empty array answers `[]` without looking at the bounds. Otherwise both endpoints are checked
+/// against the length first, `bounds::span_low` and `bounds::span_high` order the pair, and
+/// `bounds::span_size` counts it, so the arithmetic that follows stays inside the array.
+fn range_step(
+    document: &Document,
+    view: View,
+    start: Option<usize>,
+    end: Option<usize>,
+    made: &mut usize,
+) -> Result<View, SelectError> {
+    match view {
+        View::Synthetic(ids) => {
+            let count = ids.len();
+            let bounds = match boundaries(start, end, count) {
+                Some(bounds) => bounds,
+                None => return Ok(View::Synthetic(Vec::new())),
+            };
+            if !bounds::within(bounds.0, count) || !bounds::within(bounds.1, count) {
+                return Err(SelectError::RangeOutOfBounds {
+                    start: bounds.0,
+                    end: bounds.1,
+                    parent: View::Synthetic(ids),
+                });
+            }
+            let low = bounds::span_low(bounds.0, bounds.1);
+            let high = bounds::span_high(bounds.0, bounds.1);
+            let size = bounds::span_size(low, high);
+            charge(made, size)?;
+            let mut selected: Vec<NodeId> = Vec::new();
+            let mut taken = 0;
+            while taken < size {
+                let at = if bounds.1 < bounds.0 {
+                    bounds::span_down(low, high, taken)
+                } else {
+                    bounds::span_up(low, high, taken)
+                };
+                match ids.get(at) {
+                    Some(&id) => selected.push(id),
+                    None => {
+                        return Err(SelectError::RangeOutOfBounds {
+                            start: low,
+                            end: high,
+                            parent: View::Synthetic(ids),
+                        })
+                    }
+                }
+                taken += 1;
+            }
+            Ok(View::Synthetic(selected))
+        }
+        View::Source(id) => {
+            let elements = match document.get(id) {
+                Some(Node::Array(elements)) => elements,
+                _ => return Err(SelectError::InvalidArray(View::Source(id))),
+            };
+            let count = elements.len();
+            let bounds = match boundaries(start, end, count) {
+                Some(bounds) => bounds,
+                None => return Ok(View::Synthetic(Vec::new())),
+            };
+            if !bounds::within(bounds.0, count) || !bounds::within(bounds.1, count) {
+                return Err(SelectError::RangeOutOfBounds {
+                    start: bounds.0,
+                    end: bounds.1,
+                    parent: View::Source(id),
+                });
+            }
+            let low = bounds::span_low(bounds.0, bounds.1);
+            let high = bounds::span_high(bounds.0, bounds.1);
+            let size = bounds::span_size(low, high);
+            charge(made, size)?;
+            let mut selected: Vec<NodeId> = Vec::new();
+            let mut taken = 0;
+            while taken < size {
+                let at = if bounds.1 < bounds.0 {
+                    bounds::span_down(low, high, taken)
+                } else {
+                    bounds::span_up(low, high, taken)
+                };
+                match elements.get(at) {
+                    Some(&element) => selected.push(element),
+                    None => {
+                        return Err(SelectError::RangeOutOfBounds {
+                            start: low,
+                            end: high,
+                            parent: View::Source(id),
+                        })
+                    }
+                }
+                taken += 1;
+            }
+            Ok(View::Synthetic(selected))
+        }
+    }
+}
+
+/// Renders the selection: one path's view as it stands, several as an array of them.
+pub fn write(
+    renderer: &mut Renderer,
+    document: &Document,
+    selection: &Selection,
+    style: Style,
+    sort: bool,
+) -> Result<(), RenderError> {
+    if selection.views.len() == 1 {
+        return write_view(renderer, document, &selection.views[0], 0, style, sort);
+    }
+    let pretty = match &style {
+        Style::Pretty => true,
+        Style::Compact => false,
+    };
+    renderer.literal("[")?;
+    let mut index = 0;
+    while index < selection.views.len() {
+        if index > 0 {
+            renderer.literal(",")?;
+        }
+        if pretty {
+            // One level in: a newline and one indent of two spaces.
+            renderer.literal("\n  ")?;
+        }
+        write_view(renderer, document, &selection.views[index], 1, style, sort)?;
+        index += 1;
+    }
+    if pretty {
+        renderer.literal("\n")?;
+    }
+    renderer.literal("]")
+}
+
+/// Renders one view at nesting level `depth`.
+fn write_view(
+    renderer: &mut Renderer,
+    document: &Document,
+    view: &View,
+    depth: usize,
+    style: Style,
+    sort: bool,
+) -> Result<(), RenderError> {
+    match view {
+        View::Source(id) => renderer.value_at(document, *id, depth, style, sort),
+        View::Synthetic(ids) => renderer.elements_at(document, ids, depth, style, sort),
+    }
+}
+
+/// The message for a selection that stopped, without its final newline.
+///
+/// `limit` bounds the whole diagnosis as it is emitted: the sentence, the parent value it names,
+/// and the LF that the command line writes after it. So the text before and after the parent is
+/// written first, the LF is reserved with it, and the parent takes only what is left — a message
+/// built this way cannot pass `limit`, however large the parent is.
+pub fn diagnostic(error: &SelectError, document: &Document, limit: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    match error {
+        SelectError::KeyNotFound { key, parent } => {
+            out.extend_from_slice(b"Key \"");
+            out.extend_from_slice(key.as_bytes());
+            out.extend_from_slice(b"\" doesn't exist in parent ");
+            let room = parent_room(limit, out.len(), 0);
+            push_shortened(document, parent, room, &mut out);
+        }
+        SelectError::IndexOutOfBounds { index, parent } => {
+            out.extend_from_slice(b"Index ");
+            push_unsigned(&mut out, *index);
+            out.extend_from_slice(b" in parent ");
+            let suffix = code(b" is out of bounds");
+            let room = parent_room(limit, out.len(), suffix.len());
+            push_parent(document, parent, room, &mut out);
+            out.extend_from_slice(suffix.as_slice());
+        }
+        SelectError::InvalidArray(parent) => {
+            out.extend_from_slice(b"Value ");
+            let mut suffix = code(b" is not a JSON array (");
+            suffix.extend_from_slice(kind(document, parent).as_bytes());
+            suffix.push(b')');
+            let room = parent_room(limit, out.len(), suffix.len());
+            push_parent(document, parent, room, &mut out);
+            out.extend_from_slice(suffix.as_slice());
+        }
+        SelectError::InvalidObject(parent) => {
+            out.extend_from_slice(b"Value ");
+            let mut suffix = code(b" is not a JSON object (");
+            suffix.extend_from_slice(kind(document, parent).as_bytes());
+            suffix.push(b')');
+            let room = parent_room(limit, out.len(), suffix.len());
+            push_parent(document, parent, room, &mut out);
+            out.extend_from_slice(suffix.as_slice());
+        }
+        SelectError::RangeOutOfBounds { start, end, parent } => {
+            out.extend_from_slice(b"Range [");
+            push_unsigned(&mut out, *start);
+            out.extend_from_slice(b":");
+            push_unsigned(&mut out, *end);
+            out.extend_from_slice(b"] in parent ");
+            let suffix = code(b" is out of bounds");
+            let room = parent_room(limit, out.len(), suffix.len());
+            push_parent(document, parent, room, &mut out);
+            out.extend_from_slice(suffix.as_slice());
+        }
+        SelectError::TooManySelected => {
+            out.extend_from_slice(b"Query selects more than ");
+            push_unsigned(&mut out, MAX_SELECTED);
+            out.extend_from_slice(b" values");
+        }
+    }
+    out
+}
+
+/// How many bytes a parent value may take: the limit, less the text written before it, the fixed
+/// text that follows it, and the LF that the command line emits after the message.
+fn parent_room(limit: usize, written: usize, suffix: usize) -> usize {
+    limit.saturating_sub(written).saturating_sub(suffix).saturating_sub(1)
+}
+
+/// Appends a parent value in the compact layout, in the room the message has left.
+fn push_parent(document: &Document, parent: &View, room: usize, out: &mut Vec<u8>) {
+    let (text, _whole) = render_parent(document, parent, room);
+    out.extend_from_slice(text.as_bytes());
+}
+
+/// Appends a parent value shortened the way the oracle shortens a missing key's parent.
+fn push_shortened(document: &Document, parent: &View, room: usize, out: &mut Vec<u8>) {
+    let (text, whole) = render_parent(document, parent, room);
+    if !whole {
+        // Already a bounded prefix with a mark of its own.
+        out.extend_from_slice(text.as_bytes());
+        return;
+    }
+    let bytes = text.as_bytes();
+    if bytes.len() < 19 {
+        out.extend_from_slice(bytes);
+        return;
+    }
+    let mut start = 7;
+    while start > 0 && !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = bytes.len() - 7;
+    while end < bytes.len() && !text.is_char_boundary(end) {
+        end += 1;
+    }
+    if end <= start {
+        out.extend_from_slice(bytes);
+        return;
+    }
+    out.extend_from_slice(&bytes[..start]);
+    out.extend_from_slice(b" ... ");
+    out.extend_from_slice(&bytes[end..]);
+}
+
+/// Renders a parent value into a buffer of at most `room` bytes, and says whether all of it fits.
+///
+/// A value that does not fit is a bounded prefix that ends on a character boundary, with as much of
+/// the `" ..."` marker as the room holds, so the text never passes `room`.
+fn render_parent(document: &Document, parent: &View, room: usize) -> (String, bool) {
+    let mut renderer = Renderer::new(room);
+    let outcome = match parent {
+        View::Source(id) => renderer.value_at(document, *id, 0, Style::Compact, false),
+        View::Synthetic(ids) => renderer.elements_at(document, ids, 0, Style::Compact, false),
+    };
+    match outcome {
+        Ok(()) => (renderer.finish(), true),
+        Err(_) => {
+            // The value is larger than the message has room for: keep a bounded prefix that ends
+            // on a character boundary and say that it is a prefix.
+            let mut text = renderer.finish();
+            let keep = room.saturating_sub(4);
+            if text.len() > keep {
+                let mut end = keep;
+                while end > 0 && !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                text.truncate(end);
+            }
+            let left = room.saturating_sub(text.len());
+            push_marker(&mut text, left);
+            (text, false)
+        }
+    }
+}
+
+/// Appends as much of the marker `" ..."` as `left` bytes hold.
+///
+/// The marker stands for text that is not written, and the room may be smaller than the marker
+/// itself when the fixed text of a message has used up the limit; the marker gives way rather than
+/// pushing the message past it. Its bytes are ASCII, so a cut keeps the text valid.
+fn push_marker(text: &mut String, left: usize) {
+    let marker: &[u8] = b" ...";
+    let mut keep = marker.len();
+    if keep > left {
+        keep = left;
+    }
+    let mut at = 0;
+    while at < keep {
+        text.push(marker[at] as char);
+        at += 1;
+    }
+}
+
+/// Appends an unsigned number in decimal.
+fn push_unsigned(out: &mut Vec<u8>, value: usize) {
+    let mut digits = [b'0'; 20];
+    let mut at = digits.len();
+    let mut left = value;
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (left % 10) as u8;
+        left /= 10;
+        if left == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&digits[at..]);
+}
+
+/// The bytes of a fixed piece of a message.
+fn code(bytes: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(bytes);
+    out
+}

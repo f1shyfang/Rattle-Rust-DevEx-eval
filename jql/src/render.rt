@@ -1,0 +1,345 @@
+#![dialect(Rust)]
+
+//! The bounded renderer: it turns nodes into JSON text, and refuses to grow past a byte budget.
+//!
+//! Every append goes through [`Renderer::reserve`] first, so the text that a renderer holds never
+//! passes its limit. Nothing else is buffered: an append writes the bytes it reserved and no
+//! intermediate copy of a subtree is built, which keeps a large document's output to one buffer.
+//!
+//! Three layouts are on offer. [`Style::Compact`] writes no whitespace at all, which is what
+//! `--inline` prints. [`Style::Pretty`] is the default: two spaces per level, a newline between
+//! members and elements, `": "` after a key, and an empty object or array still written as `{}` or
+//! `[]`. A string at the root is not JSON text but its own text when the caller prints it raw, so
+//! [`Renderer::raw`] appends it as it stands, with no quotes and no escapes.
+//!
+//! `sort` orders every object of the value being written by key, at every level. The order is an
+//! index vector over the object's own members, so sorting copies no key and leaves the document
+//! alone.
+//!
+//! Both kinds of output share one budget: [`Renderer::value`] writes a node of the source, and
+//! [`Renderer::array`] writes a synthetic array of node ids that a query selected. A selector
+//! therefore materializes its answer inside the same bound, whether it points at source nodes or
+//! at the array it makes of them. A caller that prints a line after the value reserves that
+//! newline too, which is what [`Renderer::finish_line`] does.
+
+use std::mem;
+
+use crate::bounds;
+use crate::json::{Document, Node, NodeId};
+use crate::json_string;
+
+/// How a value is laid out.
+#[derive(Copy, Clone)]
+pub enum Style {
+    /// No whitespace at all.
+    Compact,
+    /// Two spaces of indent per level, and a newline between members.
+    Pretty,
+}
+
+/// Why rendering stopped.
+#[derive(Debug)]
+pub enum RenderError {
+    /// The value would not fit in the renderer's budget.
+    TooBig,
+    /// A node id that its document does not hold, which a checked lookup refuses instead of aborting.
+    UnknownNode,
+}
+
+impl RenderError {
+    /// The reason in words, for a diagnostic or a test.
+    pub fn reason(self) -> &'static str {
+        match self {
+            RenderError::TooBig => "output past the render budget",
+            RenderError::UnknownNode => "a node id outside its document",
+        }
+    }
+}
+
+/// A buffer that grows only up to a byte limit.
+pub struct Renderer {
+    text: String,
+    limit: usize,
+}
+
+impl Renderer {
+    /// A renderer that may hold `limit` bytes.
+    pub fn new(limit: usize) -> Renderer {
+        Renderer { text: String::new(), limit: limit }
+    }
+
+    /// A renderer that may hold [`bounds::MAX_RENDER_BYTES`] bytes.
+    pub fn standard() -> Renderer {
+        Renderer::new(bounds::MAX_RENDER_BYTES)
+    }
+
+    /// How many bytes the renderer holds.
+    pub fn len(&self) -> usize {
+        self.text.len()
+    }
+
+    /// How many more bytes the renderer may hold.
+    pub fn left(&self) -> usize {
+        match self.limit.checked_sub(self.text.len()) {
+            Some(left) => left,
+            None => 0,
+        }
+    }
+
+    /// Refuses `need` more bytes unless the budget has room for them.
+    ///
+    /// `bounds::fits` states the budget: it answers `true` exactly when the bytes held plus the
+    /// bytes asked for stay inside the limit, with no overflow, and every append asks it first.
+    pub fn reserve(&mut self, need: usize) -> Result<(), RenderError> {
+        if bounds::fits(self.text.len(), need, self.limit) {
+            Ok(())
+        } else {
+            Err(RenderError::TooBig)
+        }
+    }
+
+    /// Appends text as it stands, counting the bytes it needs.
+    pub fn literal(&mut self, text: &str) -> Result<(), RenderError> {
+        self.reserve(text.len())?;
+        self.text.push_str(text);
+        Ok(())
+    }
+
+    /// Appends text with no quotes and no escapes: the `--raw-string` output.
+    pub fn raw(&mut self, text: &str) -> Result<(), RenderError> {
+        self.literal(text)
+    }
+
+    /// Appends a string, quoted and escaped.
+    pub fn string(&mut self, text: &str) -> Result<(), RenderError> {
+        match json_string::escaped_len(text).checked_add(2) {
+            Some(need) => self.reserve(need)?,
+            None => return Err(RenderError::TooBig),
+        }
+        self.text.push('"');
+        json_string::push_escaped(text, &mut self.text);
+        self.text.push('"');
+        Ok(())
+    }
+
+    /// Appends an `i64` in decimal.
+    pub fn integer(&mut self, value: i64) -> Result<(), RenderError> {
+        if value < 0 {
+            self.literal("-")?;
+            self.unsigned((value as u64).wrapping_neg())
+        } else {
+            self.unsigned(value as u64)
+        }
+    }
+
+    /// Appends a `u64` in decimal.
+    pub fn unsigned(&mut self, value: u64) -> Result<(), RenderError> {
+        let mut digits = [b'0'; 20];
+        let mut at = digits.len();
+        let mut left = value;
+        loop {
+            at -= 1;
+            digits[at] = b'0' + (left % 10) as u8;
+            left /= 10;
+            if left == 0 {
+                break;
+            }
+        }
+        self.reserve(digits.len() - at)?;
+        let mut index = at;
+        while index < digits.len() {
+            self.text.push(digits[index] as char);
+            index += 1;
+        }
+        Ok(())
+    }
+
+    /// Appends the value at `id`, laid out by `style`, with `sort` ordering every object by key.
+    pub fn value(
+        &mut self,
+        document: &Document,
+        id: NodeId,
+        style: Style,
+        sort: bool,
+    ) -> Result<(), RenderError> {
+        self.value_at(document, id, 0, style, sort)
+    }
+
+    /// Appends the value at `id` at nesting level `depth`.
+    ///
+    /// A result that stands on its own is at depth 0. A selection of several paths is an array at
+    /// depth 0 whose results stand one level in, so this is how a group writes each of its parts
+    /// with the indent that its own members and elements continue from.
+    pub fn value_at(
+        &mut self,
+        document: &Document,
+        id: NodeId,
+        depth: usize,
+        style: Style,
+        sort: bool,
+    ) -> Result<(), RenderError> {
+        let pretty = match style {
+            Style::Pretty => true,
+            Style::Compact => false,
+        };
+        self.write_value(document, id, depth, pretty, sort)
+    }
+
+    /// Appends a synthetic array that holds the given nodes, in the order given.
+    pub fn array(
+        &mut self,
+        document: &Document,
+        ids: &Vec<NodeId>,
+        style: Style,
+        sort: bool,
+    ) -> Result<(), RenderError> {
+        self.elements_at(document, ids, 0, style, sort)
+    }
+
+    /// Appends a synthetic array of the given nodes, in the order given, at nesting level `depth`.
+    pub fn elements_at(
+        &mut self,
+        document: &Document,
+        ids: &Vec<NodeId>,
+        depth: usize,
+        style: Style,
+        sort: bool,
+    ) -> Result<(), RenderError> {
+        let pretty = match style {
+            Style::Pretty => true,
+            Style::Compact => false,
+        };
+        self.write_elements(document, ids, depth, pretty, sort)
+    }
+
+    /// The text that the renderer holds.
+    pub fn finish(mut self) -> String {
+        mem::take(&mut self.text)
+    }
+
+    /// The text that the renderer holds, and the newline that ends a whole or a streamed line.
+    pub fn finish_line(mut self) -> Result<String, RenderError> {
+        self.reserve(1)?;
+        self.text.push('\n');
+        Ok(mem::take(&mut self.text))
+    }
+
+    /// Appends the value at `id` at nesting level `depth`.
+    fn write_value(
+        &mut self,
+        document: &Document,
+        id: NodeId,
+        depth: usize,
+        pretty: bool,
+        sort: bool,
+    ) -> Result<(), RenderError> {
+        let node = match document.get(id) {
+            Some(node) => node,
+            None => return Err(RenderError::UnknownNode),
+        };
+        match node {
+            Node::Null => self.literal("null"),
+            Node::Bool(true) => self.literal("true"),
+            Node::Bool(false) => self.literal("false"),
+            Node::Int(number) => self.integer(*number),
+            Node::Uint(number) => self.unsigned(*number),
+            Node::Str(text) => self.string(text),
+            Node::Array(elements) => self.write_elements(document, elements, depth, pretty, sort),
+            Node::Object(members) => self.write_object(document, members, depth, pretty, sort),
+        }
+    }
+
+    /// Appends the array that holds `ids`, at nesting level `depth`.
+    fn write_elements(
+        &mut self,
+        document: &Document,
+        ids: &Vec<NodeId>,
+        depth: usize,
+        pretty: bool,
+        sort: bool,
+    ) -> Result<(), RenderError> {
+        if ids.is_empty() {
+            return self.literal("[]");
+        }
+        self.literal("[")?;
+        let mut index = 0;
+        while index < ids.len() {
+            if index > 0 {
+                self.literal(",")?;
+            }
+            if pretty {
+                self.newline(depth + 1)?;
+            }
+            self.write_value(document, ids[index], depth + 1, pretty, sort)?;
+            index += 1;
+        }
+        if pretty {
+            self.newline(depth)?;
+        }
+        self.literal("]")
+    }
+
+    /// Appends an object's members at nesting level `depth`.
+    fn write_object(
+        &mut self,
+        document: &Document,
+        members: &Vec<(String, NodeId)>,
+        depth: usize,
+        pretty: bool,
+        sort: bool,
+    ) -> Result<(), RenderError> {
+        if members.is_empty() {
+            return self.literal("{}");
+        }
+        // One index vector per object, built on the way in and dropped on the way out: sorting
+        // copies no key and leaves the document's own order alone.
+        let mut order: Vec<usize> = Vec::new();
+        if sort {
+            let mut index = 0;
+            while index < members.len() {
+                order.push(index);
+                index += 1;
+            }
+            order.sort_unstable_by(|left, right| members[*left].0.cmp(&members[*right].0));
+        }
+        self.literal("{")?;
+        let mut index = 0;
+        while index < members.len() {
+            if index > 0 {
+                self.literal(",")?;
+            }
+            if pretty {
+                self.newline(depth + 1)?;
+            }
+            let member = if sort { order[index] } else { index };
+            self.string(members[member].0.as_str())?;
+            if pretty {
+                self.literal(": ")?;
+            } else {
+                self.literal(":")?;
+            }
+            self.write_value(document, members[member].1, depth + 1, pretty, sort)?;
+            index += 1;
+        }
+        if pretty {
+            self.newline(depth)?;
+        }
+        self.literal("}")
+    }
+
+    /// Appends a newline and the indent of nesting level `depth`.
+    fn newline(&mut self, depth: usize) -> Result<(), RenderError> {
+        match depth.checked_mul(2).and_then(|spaces| spaces.checked_add(1)) {
+            Some(need) => self.reserve(need)?,
+            None => return Err(RenderError::TooBig),
+        }
+        self.text.push('\n');
+        let mut level = 0;
+        while level < depth {
+            self.text.push(' ');
+            self.text.push(' ');
+            level += 1;
+        }
+        Ok(())
+    }
+}

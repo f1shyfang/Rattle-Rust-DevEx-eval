@@ -1,0 +1,267 @@
+#![dialect(Rust)]
+
+//! RFC 1952: one gzip member, read and written.
+//!
+//! A member is a ten-byte header, some optional fields, one raw deflate stream, and an eight-byte
+//! trailer. This module is the framing around the deflate stream that [`crate::codec`] already
+//! carries, and it states four things:
+//!
+//! - [`payload_start`] validates the header and answers where the stream starts. The magic is
+//!   `1f 8b`, the method is `8` (deflate), and the three reserved flag bits must be zero, since a
+//!   member that sets one is one this subset does not know. The optional fields follow in the one
+//!   order the format gives them: `FEXTRA` (a two-byte length and that many bytes), `FNAME` and
+//!   `FCOMMENT` (texts that a zero ends), and `FHCRC` (the low sixteen bits of the CRC32 of every
+//!   header byte before it). Every length is checked against the bytes that are left and against a
+//!   64 KiB bound on the optional fields as a whole -- `FHCRC`'s own two bytes included -- and a
+//!   text without its zero inside that bound is refused.
+//! - [`decode`] reads one member out of `bytes`, into a buffer that the caller sized. The trailer is
+//!   read only to be checked: the output is never sized from it, so a header that lies about its
+//!   length cannot make this module write past the caller's buffer. The stream must end exactly where
+//!   the trailer starts, which is what refuses a second member, and the CRC32 and ISIZE must be the
+//!   ones that the decoded bytes give.
+//! - [`encode`] writes one member, deterministically: no optional field, no name, no time, and one
+//!   fixed header, so two runs over one payload write the same bytes.
+//! - [`frame_bound`] is the most room that one member needs for `n` payload bytes -- the deflate
+//!   stream's own bound, [`crate::codec::deflate`]'s requirement, plus the header and the trailer --
+//!   and it is stated as `framing.frame_bound`, so a caller's allocation is checked before it happens.
+//!
+//! # Invalid, and too small
+//!
+//! The deflate decoder answers two failures, and this module keeps them apart, because a caller can
+//! do something about one of them: [`Data::GzipTooSmall`] means that the buffer was not big enough
+//! for what the stream holds, and [`Data::GzipInvalid`] means that the stream is not one this subset
+//! reads. The decoder cannot always tell them apart, and says so in its own contract: a stream may
+//! need more output before it reaches the byte that makes it malformed, so a malformed stream whose
+//! buffer ran out first is reported as too small as well. A caller that has room refuses it as
+//! invalid on the next attempt; a caller that does not has heard the truth it can act on, which is
+//! that its buffer was the problem. Neither answer writes anything.
+
+use crate::codec;
+use crate::crc32;
+use crate::errors::{Data, Failure};
+
+ghost { use Rattle.ouch.specs.Gzip as framing };
+
+/// How many bytes a header takes before its optional fields.
+pub const HEADER_BYTES: usize = 10;
+
+/// How many bytes a trailer takes: a CRC32 and an ISIZE, both little-endian.
+pub const TRAILER_BYTES: usize = 8;
+
+/// The method that RFC 1952 names for deflate.
+pub const METHOD_DEFLATE: u8 = 8;
+
+/// The first byte of the magic.
+const MAGIC_FIRST: u8 = 0x1f;
+
+/// The second byte of the magic.
+const MAGIC_SECOND: u8 = 0x8b;
+
+/// `FHCRC`: a CRC16 of the header follows the optional fields.
+const FLAG_HEADER_CRC: u8 = 0x02;
+
+/// `FEXTRA`: a two-byte length and that many bytes of extra field follow.
+const FLAG_EXTRA: u8 = 0x04;
+
+/// `FNAME`: a zero-terminated name follows.
+const FLAG_NAME: u8 = 0x08;
+
+/// `FCOMMENT`: a zero-terminated comment follows.
+const FLAG_COMMENT: u8 = 0x10;
+
+/// The three bits that a header may not set: RFC 1952 reserves them, and this subset refuses them.
+///
+/// The five low bits are the ones this module reads: `FTEXT` (bit 0), which names the payload's kind
+/// and asks nothing of the framing, and the four below that name the optional fields. A header that
+/// sets `FTEXT` is accepted and the bit is read no further.
+const FLAG_RESERVED: u8 = 0xe0;
+
+/// The bytes of the extra field's own length.
+const EXTRA_LENGTH_BYTES: usize = 2;
+
+/// The bytes of the header's CRC16.
+const HEADER_CRC_BYTES: usize = 2;
+
+/// The most that a header's optional fields may hold, all of them together: 64 KiB.
+pub const MAX_METADATA_BYTES: usize = 65536;
+
+/// The one byte of `XFL` that this writer puts in a header: no extra compression flag.
+const WRITTEN_EXTRA_FLAGS: u8 = 0;
+
+/// The one byte of `OS` that this writer puts in a header: `3`, Unix.
+const WRITTEN_SYSTEM: u8 = 3;
+
+/// The bytes of the header that [`encode`] writes, and of every header it writes.
+///
+/// `FLG` is zero: no optional field, and no name -- a member that this crate writes carries the one
+/// entry that its caller named, so an embedded name would be a second answer to the same question.
+/// `MTIME` is zero, and so is `XFL`, so two runs over one payload write the same ten bytes.
+const WRITTEN_HEADER: [u8; HEADER_BYTES] = [
+    MAGIC_FIRST,
+    MAGIC_SECOND,
+    METHOD_DEFLATE,
+    0,
+    0,
+    0,
+    0,
+    0,
+    WRITTEN_EXTRA_FLAGS,
+    WRITTEN_SYSTEM,
+];
+
+/// The four bytes at `at`, little-endian.
+fn word(bytes: &[u8], at: usize) -> u32 {
+    bytes[at] as u32
+        + 256 * (bytes[at + 1] as u32)
+        + 65536 * (bytes[at + 2] as u32)
+        + 16777216 * (bytes[at + 3] as u32)
+}
+
+/// The index after the zero that ends the text at `at`, and how many bytes the text and its zero took.
+///
+/// `room` is what is left of the optional fields' 64 KiB bound: a text that reaches past it, or past
+/// the bytes that are there, is refused, so no search here is unbounded.
+fn terminated(bytes: &[u8], at: usize, room: usize) -> Result<(usize, usize), Failure> {
+    let mut end = at;
+    while end < bytes.len() && end - at < room {
+        if bytes[end] == 0 {
+            return Ok((end + 1, end + 1 - at));
+        }
+        end += 1;
+    }
+    Err(Failure::Data(Data::GzipMetadata))
+}
+
+/// Whether the optional fields have room for `added` more bytes.
+fn fits(metadata: usize, added: usize) -> Result<usize, Failure> {
+    let total = metadata + added;
+    if total > MAX_METADATA_BYTES {
+        return Err(Failure::Data(Data::GzipMetadata));
+    }
+    Ok(total)
+}
+
+/// Where a member's deflate stream starts, after the header and its optional fields.
+///
+/// The header is checked field by field: the magic, the method, the reserved flag bits, and then the
+/// optional fields in the order that the format gives them, each length against the bytes that are
+/// left and against [`MAX_METADATA_BYTES`]. The answer is the index of the stream's first byte, so a
+/// caller reads exactly the bytes that the header claims and no others.
+pub fn payload_start(bytes: &[u8]) -> Result<usize, Failure> {
+    if bytes.len() < HEADER_BYTES {
+        return Err(Failure::Data(Data::Truncated));
+    }
+    if bytes[0] != MAGIC_FIRST || bytes[1] != MAGIC_SECOND || bytes[2] != METHOD_DEFLATE {
+        return Err(Failure::Data(Data::GzipNotGzip));
+    }
+    let flags = bytes[3];
+    if flags & FLAG_RESERVED != 0 {
+        return Err(Failure::Data(Data::GzipReserved));
+    }
+    let mut at = HEADER_BYTES;
+    let mut metadata: usize = 0;
+    if flags & FLAG_EXTRA != 0 {
+        if at + EXTRA_LENGTH_BYTES > bytes.len() {
+            return Err(Failure::Data(Data::GzipMetadata));
+        }
+        let length = bytes[at] as usize + 256 * (bytes[at + 1] as usize);
+        metadata = fits(metadata, EXTRA_LENGTH_BYTES + length)?;
+        at += EXTRA_LENGTH_BYTES;
+        if at + length > bytes.len() {
+            return Err(Failure::Data(Data::GzipMetadata));
+        }
+        at += length;
+    }
+    if flags & FLAG_NAME != 0 {
+        let (next, added) = terminated(bytes, at, MAX_METADATA_BYTES - metadata)?;
+        metadata = fits(metadata, added)?;
+        at = next;
+    }
+    if flags & FLAG_COMMENT != 0 {
+        let (next, added) = terminated(bytes, at, MAX_METADATA_BYTES - metadata)?;
+        metadata = fits(metadata, added)?;
+        at = next;
+    }
+    if flags & FLAG_HEADER_CRC != 0 {
+        // The CRC16's own two bytes are part of the same optional-field budget as the fields it
+        // covers, so a header whose metadata is otherwise exactly at the bound has no room for it.
+        metadata = fits(metadata, HEADER_CRC_BYTES)?;
+        if at + HEADER_CRC_BYTES > bytes.len() {
+            return Err(Failure::Data(Data::GzipMetadata));
+        }
+        let stored = bytes[at] as u32 + 256 * (bytes[at + 1] as u32);
+        if stored != crc32::of(&bytes[..at]) & 0xffff {
+            return Err(Failure::Data(Data::GzipBadHeaderCrc));
+        }
+        at += HEADER_CRC_BYTES;
+    }
+    Ok(at)
+}
+
+/// Reads the one member that `bytes` holds into `out`, and answers how many bytes it decoded.
+///
+/// The header comes first, then the stream, and the eight trailer bytes are read only to be
+/// checked: `out` is the caller's own bound, so a member whose decoded bytes do not fit is
+/// [`Data::GzipTooSmall`] whatever its trailer says. The stream has to end exactly where the
+/// trailer starts -- a byte more, or a second member, is [`Data::GzipTrailing`] -- and the trailer's
+/// CRC32 and ISIZE have to be the ones the decoded bytes give.
+pub fn decode(bytes: &[u8], out: &mut [u8]) -> Result<usize, Failure> {
+    let start = payload_start(bytes)?;
+    if bytes.len() < start + TRAILER_BYTES {
+        return Err(Failure::Data(Data::Truncated));
+    }
+    let end = bytes.len() - TRAILER_BYTES;
+    let (decoded, consumed) = match codec::inflate(&bytes[start..end], out) {
+        Ok(counts) => counts,
+        Err(codec::Error::Invalid) => return Err(Failure::Data(Data::GzipInvalid)),
+        Err(codec::Error::TooSmall) => return Err(Failure::Data(Data::GzipTooSmall)),
+    };
+    if start + consumed != end {
+        return Err(Failure::Data(Data::GzipTrailing));
+    }
+    if word(bytes, end) != crc32::of(&out[..decoded]) {
+        return Err(Failure::Data(Data::GzipChecksum));
+    }
+    if word(bytes, end + 4) != decoded as u32 {
+        return Err(Failure::Data(Data::GzipLength));
+    }
+    Ok(decoded)
+}
+
+/// The most room that one member needs for `count` payload bytes.
+///
+/// A stored deflate block costs five bytes for each 65535 bytes it carries and one final block, so
+/// [`crate::codec::deflate`] needs `count + 5 * (count / 65535 + 1)` bytes; a member adds the ten
+/// header bytes and the eight trailer bytes. The answer is `framing.frame_bound`, which is the same
+/// number written as that bound plus eighteen, so a caller's allocation is the format's own bound
+/// and not a guess.
+pub fn frame_bound(count: usize) -> usize
+    ensures { result ≡ framing.frame_bound count }
+{
+    count + 5 * (count / 65535 + 1) + HEADER_BYTES + TRAILER_BYTES
+}
+
+/// Writes one member for `data` at compression `level` into `out`, and answers how many bytes it took.
+///
+/// `out` holds at least [`frame_bound`]'s answer for `data`'s length, which is the bound that the
+/// deflate stream's own contract requires plus this format's framing. The header is
+/// [`WRITTEN_HEADER`], and the trailer is the CRC32 and the length of `data`, so the same payload
+/// always writes the same member.
+pub fn encode(data: &[u8], level: u8, out: &mut [u8]) -> usize
+    requires { framing.frame_bound (length data.now) ≤ length out.old }
+{
+    let (head, body) = out.split_at_mut(HEADER_BYTES);
+    head.copy_from_slice(&WRITTEN_HEADER);
+    let length = codec::deflate(data, level, body);
+    let (trailer, _rest) = body[length..].split_at_mut(TRAILER_BYTES);
+    trailer.copy_from_slice(&tail(data));
+    HEADER_BYTES + length + TRAILER_BYTES
+}
+
+/// The trailer that a member for `data` ends with: its CRC32, then its length, both little-endian.
+fn tail(data: &[u8]) -> [u8; TRAILER_BYTES] {
+    let mut bytes = [0u8; TRAILER_BYTES];
+    bytes[..4].copy_from_slice(&crc32::of(data).to_le_bytes());
+    bytes[4..].copy_from_slice(&(data.len() as u32).to_le_bytes());
+    bytes
+}

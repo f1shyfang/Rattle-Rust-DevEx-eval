@@ -1,0 +1,239 @@
+#![dialect(Rust)]
+
+//! Reading one decimal literal into a number.
+//!
+//! A literal is an optional `-`, then digits with an optional `.` among them, then an optional
+//! `e` or `E` and an optional `+` or `-` and digits. So `42`, `0.5`, `.5` and `1.25e-3` are
+//! literals, and `5.` and `1/3` are not: fend reads a point as needing a digit after it, and `/` as
+//! division between two literals, which is the command line's job.
+//!
+//! # The bounds
+//!
+//! A literal is answered as a number only if its canonical form fits `number::LIMIT`: a value whose
+//! magnitude or denominator would pass `10^18` is `OutOfRange`.
+//!
+//! The digits of the mantissa are read without being taken for a value of their own. Leading zeros
+//! say nothing, trailing zeros are places that the mantissa's own exponent gives back, and a
+//! significand of more than 78 digits names a value outside the bound. The significand is then
+//! reduced against its power of ten, by dividing out twos and fives, before any denominator is
+//! formed, so the 59 places below the point that spell `1/2^59` are read as
+//! `1/576460752303423488`: that value fits the bound, though its written significand is 42 digits
+//! and its written denominator is `10^59`.
+//!
+//! The written scientific exponent has a magnitude limit of 38, including for a zero mantissa.
+//! The resulting rational's numerator and denominator have their own separate bounds.
+//!
+//! The arithmetic here runs in the Rust dialect, so its digit arithmetic aborts instead of asking for
+//! a proof. Every value that it hands back went through `number::Num::from_parts`, which checks the
+//! bound, and the tests compare it with the Rust fend's own lexer.
+
+use crate::number::{Num, NumError, LIMIT};
+
+/// The most digits that a literal's significand holds once its trailing zeros are dropped.
+///
+/// A canonical value has a magnitude and a denominator of at most `10^18`, and its written form is
+/// that fraction scaled by a power of ten of at most `10^59`, so a significand that names one has at
+/// most 78 digits. A longer one names a value outside the bound, whatever its exponent says.
+const SIGNIFICAND_LIMIT: usize = 78;
+
+/// The most places below the point that a value inside the bound can need.
+///
+/// A denominator of at most `10^18` is `2^a * 5^b` with each exponent at most 59, since
+/// `2^60 = 1152921504606846976` is above `10^18`. A significand whose last digit is not zero is not
+/// divisible by ten, so it is missing one of those two factors: `2^k` or `5^k` stays in the reduced
+/// denominator, and a significand `k` places down for `k` above 59 is a value outside the bound.
+const PLACES_LIMIT: i64 = 59;
+
+/// The largest exponent that a literal may name, in either direction.
+const EXPONENT_LIMIT: i64 = 38;
+
+/// The value of a decimal digit byte, or `None`.
+fn digit_of(byte: u8) -> Option<u32> {
+    if byte >= b'0' && byte <= b'9' {
+        Some((byte - b'0') as u32)
+    } else {
+        None
+    }
+}
+
+/// Replaces the decimal digits in `digits[0..held]` by their quotient by `by`, which has to divide
+/// them, and answers the length of the quotient with the leading zero that the division may leave
+/// dropped.
+///
+/// Each step holds a remainder below `by` and a digit, so it divides a value below `by * 10`, which
+/// is at most 50 for the divisors this uses.
+fn divide_digits(digits: &mut [u8; SIGNIFICAND_LIMIT], held: usize, by: u8) -> usize {
+    let mut carry: u8 = 0;
+    let mut index = 0usize;
+    while index < held {
+        let current = carry * 10 + digits[index];
+        digits[index] = current / by;
+        carry = current % by;
+        index += 1;
+    }
+    if digits[0] != 0 || held == 1 {
+        return held;
+    }
+    let mut shift = 0usize;
+    while shift + 1 < held {
+        digits[shift] = digits[shift + 1];
+        shift += 1;
+    }
+    held - 1
+}
+
+/// The value that a decimal literal names, or why it names none.
+pub fn parse(text: &[u8]) -> Result<Num, NumError> {
+    let len = text.len();
+    let mut index = 0usize;
+    let mut negative = false;
+    if index < len && text[index] == b'-' {
+        negative = true;
+        index += 1;
+    }
+    // The significand's digits, with its leading zeros dropped and its trailing zeros still held
+    // back in `pending`: a zero that a digit follows is a place, and one that nothing follows is not.
+    let mut digits = [0u8; SIGNIFICAND_LIMIT];
+    let mut held = 0usize;
+    let mut pending = 0usize;
+    // How many digits the literal wrote below the point, and the exponent that it named.
+    let mut places: i64 = 0;
+    let mut exponent: i64 = 0;
+    let mut exponent_negative = false;
+    let mut seen_digit = false;
+    let mut seen_point = false;
+    let mut point_has_digit = false;
+    let mut in_exponent = false;
+    while index < len {
+        let byte = text[index];
+        index += 1;
+        if byte == b'.' {
+            if in_exponent || seen_point {
+                return Err(NumError::BadLiteral);
+            }
+            seen_point = true;
+            point_has_digit = false;
+            continue;
+        }
+        if byte == b'e' || byte == b'E' {
+            if in_exponent || !seen_digit {
+                return Err(NumError::BadLiteral);
+            }
+            in_exponent = true;
+            if index < len && (text[index] == b'+' || text[index] == b'-') {
+                exponent_negative = text[index] == b'-';
+                index += 1;
+            }
+            if index == len {
+                return Err(NumError::BadLiteral);
+            }
+            continue;
+        }
+        let Some(digit) = digit_of(byte) else {
+            return Err(NumError::BadLiteral);
+        };
+        seen_digit = true;
+        if in_exponent {
+            if exponent > EXPONENT_LIMIT {
+                return Err(NumError::OutOfRange);
+            }
+            exponent = exponent * 10 + digit as i64;
+            if exponent > EXPONENT_LIMIT {
+                return Err(NumError::OutOfRange);
+            }
+            continue;
+        }
+        if seen_point {
+            point_has_digit = true;
+            places += 1;
+        }
+        if digit == 0 {
+            if held > 0 {
+                pending += 1;
+            }
+            continue;
+        }
+        // A digit that is not zero makes the zeros held back into places between two digits of the
+        // significand. What that leaves is a prefix of the significand, so a significand over the
+        // limit shows here, before the digits are used.
+        if held + pending + 1 > SIGNIFICAND_LIMIT {
+            return Err(NumError::OutOfRange);
+        }
+        while pending > 0 {
+            digits[held] = 0;
+            held += 1;
+            pending -= 1;
+        }
+        digits[held] = digit as u8;
+        held += 1;
+    }
+    if !seen_digit {
+        return Err(NumError::EmptyLiteral);
+    }
+    if seen_point && !point_has_digit {
+        // fend reads `5.` as a missing digit rather than as five.
+        return Err(NumError::BadLiteral);
+    }
+    if held == 0 {
+        // Every digit was zero, so the literal names zero however many places it wrote.
+        return Num::from_parts(negative, 0, 1);
+    }
+    // The value is `digits * 10^shift`: the trailing zeros are no part of the significand, and each
+    // place below the point divides it.
+    let written = if exponent_negative { -exponent } else { exponent };
+    let shift = written + pending as i64 - places;
+    if shift >= 0 {
+        // A whole number: the significand, then the places that it is worth. Nothing is reduced, and
+        // a value above the bound is refused as soon as it passes it.
+        let mut mag: u128 = 0;
+        for digit in 0..held {
+            mag = mag * 10 + digits[digit] as u128;
+            if mag > LIMIT {
+                return Err(NumError::OutOfRange);
+            }
+        }
+        for _ in 0..shift {
+            if mag > LIMIT / 10 {
+                return Err(NumError::OutOfRange);
+            }
+            mag *= 10;
+        }
+        return Num::from_parts(negative, mag, 1);
+    }
+    if -shift > PLACES_LIMIT {
+        return Err(NumError::OutOfRange);
+    }
+    // The value is below one, so it is `significand / 10^places`, and the twos and fives that the
+    // significand divides by leave the fraction in lowest terms before `from_parts` sees it.
+    let mut twos = -shift;
+    let mut fives = -shift;
+    while twos > 0 && digits[held - 1] % 2 == 0 {
+        held = divide_digits(&mut digits, held, 2);
+        twos -= 1;
+    }
+    while fives > 0 && digits[held - 1] % 5 == 0 {
+        held = divide_digits(&mut digits, held, 5);
+        fives -= 1;
+    }
+    let mut den: u128 = 1;
+    for _ in 0..twos {
+        if den > LIMIT / 2 {
+            return Err(NumError::OutOfRange);
+        }
+        den *= 2;
+    }
+    for _ in 0..fives {
+        if den > LIMIT / 5 {
+            return Err(NumError::OutOfRange);
+        }
+        den *= 5;
+    }
+    let mut mag: u128 = 0;
+    for digit in 0..held {
+        mag = mag * 10 + digits[digit] as u128;
+        if mag > LIMIT {
+            return Err(NumError::OutOfRange);
+        }
+    }
+    Num::from_parts(negative, mag, den)
+}

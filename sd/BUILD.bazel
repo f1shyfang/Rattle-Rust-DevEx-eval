@@ -1,0 +1,16 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_test")
+
+# The `sd` program: `src/main.rt` with the byte matcher in `src/replace.rt`.
+rattle_binary(
+    name = "sd",
+    deps = [
+        "@rattle//library/std",
+    ],
+)
+
+# The crate's `#[test]` functions, run by `bazel test //:sd_test`.
+rattle_test(
+    name = "sd_test",
+    crate = ":sd",
+    size = "small",
+)

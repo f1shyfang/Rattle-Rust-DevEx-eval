@@ -1,0 +1,881 @@
+//! The matcher's own cases.
+//!
+//! Each one asks `replace_bytes` for a whole input, so it checks the scan rather than a line loop:
+//! the same function that a line, an `--across` input and a preview all go through. A test may
+//! panic, so a false `assert!` shows up when it runs and costs no proof; the calls' contracts are
+//! the crate's own goals, which are the ones `proofs/` is about.
+
+use crate::replace::replace_bytes;
+
+#[test]
+fn adjacent_matches_do_not_overlap() {
+    // `aa` matches at the first byte only: the step after it copies the leftover `a`.
+    assert!(replace_bytes(b"aa", b"X", 0, b"aaa") == vec![b'X', b'a']);
+}
+
+#[test]
+fn a_match_after_copied_bytes() {
+    assert!(replace_bytes(b"ab", b"X", 0, b"aab") == vec![b'a', b'X']);
+}
+
+#[test]
+fn a_find_longer_than_the_source_changes_nothing() {
+    assert!(replace_bytes(b"abcd", b"X", 0, b"abc") == vec![b'a', b'b', b'c']);
+}
+
+#[test]
+fn an_empty_find_matches_every_byte_boundary() {
+    // Before each byte and after the last one, which is what the oracle does.
+    assert!(replace_bytes(b"", b"X", 0, b"ab") == vec![b'X', b'a', b'X', b'b', b'X']);
+}
+
+#[test]
+fn an_empty_find_walks_bytes_that_are_not_text() {
+    assert!(replace_bytes(b"", b"X", 0, b"\xff\xfe") == vec![b'X', 0xff, b'X', 0xfe, b'X']);
+}
+
+#[test]
+fn an_empty_find_on_an_empty_source() {
+    assert!(replace_bytes(b"", b"X", 0, b"") == vec![b'X']);
+}
+
+#[test]
+fn an_empty_find_with_a_limit() {
+    assert!(replace_bytes(b"", b"X", 1, b"ab") == vec![b'X', b'a', b'b']);
+}
+
+#[test]
+fn deleting_every_match() {
+    assert!(replace_bytes(b"a", b"", 0, b"aba") == vec![b'b']);
+}
+
+#[test]
+fn a_limit_stops_the_scan() {
+    assert!(replace_bytes(b"a", b"X", 1, b"aaa") == vec![b'X', b'a', b'a']);
+}
+
+#[test]
+fn a_limit_of_zero_is_no_limit() {
+    assert!(replace_bytes(b"a", b"X", 0, b"aaa") == vec![b'X', b'X', b'X']);
+}
+
+#[test]
+fn a_match_may_cross_a_line() {
+    // The harness's `-A` smoke case, through the matcher alone: `c\nd` across a line boundary.
+    assert!(replace_bytes(b"c\nd", b"Q", 0, b"abc\ndef\n") == vec![b'a', b'b', b'Q', b'e', b'f', b'\n']);
+}
+
+// ------------------------------------------------------------------------------------------------
+// Regular expressions
+//
+// These cases drive `regex::compile` and `regex::replace_unit` — the pair every transformation goes
+// through — for what the subset promises: which match wins, what each capture holds, how far `.`,
+// `^` and `$` reach, and where the caps stop a run. The last case compiles every small pattern
+// twice, once into the engine's bytecode and once into a plain backtracking program written here,
+// and compares what the two do over every short input.
+
+use crate::regex;
+
+/// A pattern's worth of bytes, so a case can hold a pattern in a `Vec`.
+fn bytes(text: &[u8]) -> Vec<u8> {
+    text.to_vec()
+}
+
+/// Rewrites a whole unit through a pattern, or `None` when the pattern, the template or a cap
+/// refuses the run.
+fn rewrite_with(
+    pattern: &[u8],
+    flags: &[u8],
+    template: &[u8],
+    unit: &[u8],
+    limit: usize,
+) -> Option<Vec<u8>> {
+    let program = match regex::compile(pattern, flags) {
+        Ok(program) => program,
+        Err(_) => return None,
+    };
+    let read = read_template(&program, template);
+    let mut out: Vec<u8> = Vec::new();
+    let code = regex::replace_unit(&program, &read, limit, unit, &mut out);
+    if code != regex::LIMIT_NONE {
+        return None;
+    }
+    Some(out)
+}
+
+/// The same, with no flags and no limit.
+fn rewrite(pattern: &[u8], template: &[u8], unit: &[u8]) -> Option<Vec<u8>> {
+    rewrite_with(pattern, b"", template, unit, 0)
+}
+
+/// What a pattern does to a unit, as the cases below read it.
+fn replaced(pattern: &[u8], template: &[u8], unit: &[u8]) -> Vec<u8> {
+    match rewrite(pattern, template, unit) {
+        Some(out) => out,
+        None => Vec::new(),
+    }
+}
+
+/// A replacement read into the pieces a match expands, which is what the command line prepares once
+/// the pattern is compiled.
+fn read_template(program: &regex::Program, raw: &[u8]) -> regex::Template {
+    match regex::unescape_template(raw) {
+        Ok(text) => regex::tokenize_template(program, text),
+        Err(_) => regex::empty_template(),
+    }
+}
+
+/// Why a pattern is refused, when it is.
+fn refusal(pattern: &[u8]) -> Option<regex::PKind> {
+    match regex::compile(pattern, b"") {
+        Ok(_) => None,
+        Err(problem) => Some(problem.kind),
+    }
+}
+
+#[test]
+fn the_earlier_branch_of_an_alternation_wins() {
+    // `(a|ab)` on `ab` takes `a`, so `b` is left over: leftmost, then the earlier alternative.
+    assert!(rewrite(b"(a|ab)", b"X", b"ab") == Some(vec![b'X', b'b']));
+    // `(ab|a)b` cannot take `a` and still reach `b`, so the earlier branch is the one that works.
+    assert!(rewrite(b"(ab|a)b", b"X", b"ab") == Some(vec![b'X']));
+}
+
+#[test]
+fn a_greedy_repeat_gives_bytes_back_for_what_follows() {
+    // `(a+)a` on `aaa` matches the whole unit, with `aa` in the group.
+    assert!(rewrite(b"(a+)a", b"<$1>", b"aaa") == Some(bytes(b"<aa>")));
+}
+
+#[test]
+fn a_repeat_of_a_group_keeps_the_capture_that_participated_last() {
+    // `((a)?b)+` on `abb`: the second round takes `b` without the optional `a`, and group 1 holds
+    // the last round's `b`. The `a` that group 2 saw in the first round is still there.
+    assert!(rewrite(b"((a)?b)+", b"<$1|$2>", b"abb") == Some(bytes(b"<b|a>")));
+    // The last round is the `b`, so group 1 holds it; group 2 keeps the `a` of the first round.
+    assert!(rewrite(b"((a)|(b))+", b"<$1|$2>", b"ab") == Some(bytes(b"<b|a>")));
+}
+
+#[test]
+fn a_capture_on_a_path_that_lost_is_empty() {
+    assert!(rewrite(b"(a)|(b)", b"<$1|$2>", b"b") == Some(bytes(b"<|b>")));
+    assert!(rewrite(b"(a)|(a)", b"<$1,$2>", b"a") == Some(bytes(b"<a,>")));
+}
+
+#[test]
+fn a_named_group_is_the_group_its_number_names() {
+    assert!(rewrite(b"(?<x>a)(b)?", b"<$x,$1,$2>", b"a") == Some(bytes(b"<a,a,>")));
+    assert!(rewrite(b"(?P<y>a)", b"<$y>", b"a") == Some(bytes(b"<a>")));
+    assert!(rewrite(b"(?<x>a)(?<y>b)", b"<$y$x>", b"ab") == Some(bytes(b"<ba>")));
+}
+
+#[test]
+fn an_optional_group_that_did_not_participate_is_empty() {
+    assert!(rewrite(b"x(y)?", b"<[$2]>", b"x") == Some(bytes(b"<[]>")));
+    assert!(rewrite(b"x(y)?", b"<[$1]>", b"xy") == Some(bytes(b"<[y]>")));
+}
+
+#[test]
+fn a_braced_reference_is_exact_and_never_ambiguous() {
+    // `${1tail}` names the group `1tail`, which no pattern in this subset has, so it expands to
+    // nothing. It is not the group `1` followed by the text `tail`: a brace closes the name.
+    assert!(rewrite(b"(a)", b"${1tail}", b"a") == Some(Vec::new()));
+    assert!(rewrite(b"(a)", b"x${1tail}y", b"a") == Some(bytes(b"xy")));
+    // A braced number is a reference like any other, and the text after the brace is literal.
+    assert!(rewrite(b"(a)", b"${1}tail", b"a") == Some(bytes(b"atail")));
+    match regex::validate_template(b"${1tail}") {
+        Ok(()) => {}
+        Err(_) => assert!(false),
+    }
+    // The unbraced spelling is the ambiguous one: it runs on into the word, and is refused where
+    // the reference starts.
+    match regex::validate_template(b"$1tail") {
+        Ok(()) => assert!(false),
+        Err(ambiguous) => {
+            assert!(ambiguous.start == 1);
+            assert!(ambiguous.end == 6);
+            assert!(ambiguous.digits == 1);
+        }
+    }
+    // A reference that is all digits is not ambiguous, and neither is one that starts a name.
+    match regex::validate_template(b"$1") {
+        Ok(()) => {}
+        Err(_) => assert!(false),
+    }
+    match regex::validate_template(b"$name") {
+        Ok(()) => {}
+        Err(_) => assert!(false),
+    }
+}
+
+#[test]
+fn a_repeat_of_a_group_keeps_the_whole_run() {
+    assert!(rewrite(b"((a)+)", b"<$1>", b"aaa") == Some(bytes(b"<aaa>")));
+    assert!(rewrite(b"(a*)", b"<$1>", b"aa") == Some(bytes(b"<aa>")));
+}
+
+#[test]
+fn a_plus_of_a_nonnullable_body_cannot_match_nothing() {
+    // `a+` cannot match nothing, so a repeat of it is a body this build runs: `(a+)+`, `(a+)?`
+    // and `(a+)*` each take the whole run of `a`s, and the group holds what the last round saw.
+    assert!(rewrite(b"(a+)+", b"X", b"aaa") == Some(vec![b'X']));
+    assert!(rewrite(b"(a+)+", b"<$1>", b"aaa") == Some(bytes(b"<aaa>")));
+    assert!(rewrite(b"(a+)?", b"X", b"aaa") == Some(vec![b'X']));
+    assert!(rewrite(b"(a+)*", b"X", b"aaa") == Some(vec![b'X']));
+    assert!(rewrite(b"(a+)+", b"X", b"aab") == Some(vec![b'X', b'b']));
+    // A `*` or a `?` can match nothing, so a repeat of one is still refused.
+    assert!(refusal(b"(a*)+") == Some(regex::PKind::RepeatUnsupported));
+    assert!(refusal(b"(a?)+") == Some(regex::PKind::RepeatUnsupported));
+    assert!(refusal(b"(a*)*") == Some(regex::PKind::RepeatUnsupported));
+    assert!(refusal(b"(a|)+") == Some(regex::PKind::RepeatUnsupported));
+}
+
+#[test]
+fn an_empty_pattern_matches_at_every_scalar_boundary() {
+    // Before each byte and after the last one, inside a scalar as well as around it: the empty
+    // pattern sees byte positions, and the pinned engine does the same.
+    assert!(rewrite(b"", b"X", b"ab") == Some(vec![b'X', b'a', b'X', b'b', b'X']));
+    assert!(
+        rewrite(b"", b"X", b"a\xc3\xa9")
+            == Some(vec![b'X', b'a', b'X', 0xc3, b'X', 0xa9, b'X'])
+    );
+    assert!(rewrite(b"", b"X", b"") == Some(vec![b'X']));
+}
+
+#[test]
+fn a_star_takes_the_longest_run_and_still_ends() {
+    assert!(rewrite(b"a*", b"X", b"a") == Some(vec![b'X']));
+    // The empty match after the `a` is not yielded twice: the scan steps over `b` and ends.
+    assert!(rewrite(b"a*", b"X", b"ab") == Some(vec![b'X', b'b', b'X']));
+}
+
+#[test]
+fn a_dot_takes_one_scalar() {
+    assert!(rewrite(b".", b"X", b"a\xc3\xa9") == Some(vec![b'X', b'X']));
+    // A line feed is not a scalar `.` takes, unless `s` says so.
+    assert!(rewrite(b".", b"X", b"a\nb") == Some(vec![b'X', b'\n', b'X']));
+    assert!(rewrite_with(b".", b"s", b"X", b"a\nb", 0) == Some(vec![b'X', b'X', b'X']));
+    // A scalar is one match wherever it stands, and what follows it starts after its last byte: a
+    // dot that moved on by one byte would leave `a` unreachable here.
+    assert!(rewrite(b".a", b"X", &[0xc3, 0xa9, b'a']) == Some(vec![b'X']));
+    assert!(rewrite(b"..", b"X", &[0xc3, 0xa9, b'a']) == Some(vec![b'X']));
+    assert!(
+        rewrite(b"^..$", b"X", &[0xc3, 0xa9, 0xf0, 0x9f, 0xa6, 0x80]) == Some(vec![b'X'])
+    );
+    // Two dots take `é` and `🦀`, four bytes and two.
+    assert!(
+        rewrite(b"(.)(.)", b"<$1|$2>", &[0xc3, 0xa9, 0xf0, 0x9f, 0xa6, 0x80])
+            == Some(vec![b'<', 0xc3, 0xa9, b'|', 0xf0, 0x9f, 0xa6, 0x80, b'>'])
+    );
+    // A dot and a literal that names the same scalar are two ways to the same place, so a repeat of
+    // the pair takes both scalars and then ends.
+    let mut either: Vec<u8> = Vec::new();
+    either.extend_from_slice(b"(?:");
+    either.extend_from_slice(&[0xc3, 0xa9]);
+    either.extend_from_slice(b"|.)+");
+    assert!(
+        rewrite(&either, b"<$0>", &[0xc3, 0xa9, 0xf0, 0x9f, 0xa6, 0x80])
+            == Some(vec![b'<', 0xc3, 0xa9, 0xf0, 0x9f, 0xa6, 0x80, b'>'])
+    );
+    // `.*` takes a whole run of scalars, and does not stop at the end of the first.
+    assert!(
+        rewrite(b".*", b"<$0>", &[0xc3, 0xa9, b'a'])
+            == Some(vec![b'<', 0xc3, 0xa9, b'a', b'>'])
+    );
+}
+
+#[test]
+fn invalid_bytes_are_left_alone() {
+    // `\xff` and a lone `\xc3` are not scalars, so `.` steps over them and `sd` copies them.
+    assert!(rewrite(b".", b"X", b"\xff\xc3a") == Some(vec![0xff, 0xc3, b'X']));
+    assert!(rewrite(b".", b"X", b"\xe0\x80\x80") == Some(vec![0xe0, 0x80, 0x80]));
+}
+
+#[test]
+fn a_literal_scalar_matches_its_own_bytes_only() {
+    assert!(rewrite(b"\xc3\xa9", b"X", b"\xc3\xa9") == Some(vec![b'X']));
+    assert!(rewrite(b"\xc3\xa9", b"X", b"\xc3") == Some(vec![0xc3]));
+    assert!(rewrite(b"\xc3\xa9", b"X", b"\xc3\xa8") == Some(vec![0xc3, 0xa8]));
+}
+
+#[test]
+fn anchors_see_lines_until_a_flag_turns_multiline_off() {
+    // A unit that holds a line feed, so the anchors have something to find.
+    assert!(rewrite(b"^", b"X", b"a\nb") == Some(bytes(b"Xa\nXb")));
+    assert!(rewrite_with(b"^", b"e", b"X", b"a\nb", 0) == Some(bytes(b"Xa\nb")));
+    assert!(rewrite(b"$", b"X", b"a\nb") == Some(bytes(b"aX\nbX")));
+    assert!(rewrite_with(b"$", b"e", b"X", b"a\nb", 0) == Some(bytes(b"a\nbX")));
+    // `s` turns multiline off as well, and an `m` in the same string turns it back on.
+    assert!(rewrite_with(b"^", b"s", b"X", b"a\nb", 0) == Some(bytes(b"Xa\nb")));
+    assert!(rewrite_with(b"^", b"ms", b"X", b"a\nb", 0) == Some(bytes(b"Xa\nXb")));
+}
+
+#[test]
+fn a_class_takes_the_members_it_lists() {
+    assert!(rewrite(b"[ab]+", b"X", b"abc") == Some(vec![b'X', b'c']));
+    assert!(rewrite(b"[a-c]+", b"X", b"xabcz") == Some(vec![b'x', b'X', b'z']));
+    // A hyphen is a member when it is escaped, or the last thing in the class.
+    assert!(rewrite(b"[ab-]+", b"X", b"a-b") == Some(vec![b'X']));
+    assert!(rewrite(b"[a\\-c]+", b"X", b"a-c") == Some(vec![b'X']));
+    // The punctuation that means something elsewhere is a plain member inside a class.
+    assert!(rewrite(b"[]]", b"X", b"a]b") == Some(vec![b'a', b'X', b'b']));
+    assert!(rewrite(b"[\\]]", b"X", b"a]b") == Some(vec![b'a', b'X', b'b']));
+    assert!(rewrite(b"[$]", b"X", b"a$b") == Some(vec![b'a', b'X', b'b']));
+    assert!(rewrite(b"[.]", b"X", b"a.b") == Some(vec![b'a', b'X', b'b']));
+}
+
+#[test]
+fn a_malformed_pattern_is_refused_where_the_mistake_is() {
+    assert!(refusal(b"(") == Some(regex::PKind::UnclosedGroup));
+    assert!(refusal(b"[a") == Some(regex::PKind::UnclosedClass));
+    assert!(refusal(b"a)") == Some(regex::PKind::UnopenedGroup));
+    assert!(refusal(b"\\") == Some(regex::PKind::EscapeEnd));
+    assert!(refusal(b"\\q") == Some(regex::PKind::EscapeUnknown));
+    assert!(refusal(b"*a") == Some(regex::PKind::RepeatMissing));
+    assert!(refusal(b"[z-a]") == Some(regex::PKind::ClassRange));
+    assert!(refusal(b"(?<n") == Some(regex::PKind::NameUnclosed));
+    assert!(refusal(b"(?<>a)") == Some(regex::PKind::NameEmpty));
+    assert!(refusal(b"(?<1a>x)") == Some(regex::PKind::NameChar));
+    assert!(refusal(b"a{,3}") == Some(regex::PKind::CountedDecimal));
+    assert!(refusal(b"a{2") == Some(regex::PKind::CountedUnclosed));
+}
+
+#[test]
+fn a_form_this_build_does_not_run_is_refused_as_such() {
+    assert!(refusal(b"(?=a)") == Some(regex::PKind::Lookaround));
+    assert!(refusal(b"(a)\\1") == Some(regex::PKind::Backreference));
+    assert!(refusal(b"a*?") == Some(regex::PKind::LazyUnsupported));
+    assert!(refusal(b"a{2,3}") == Some(regex::PKind::CountedUnsupported));
+    assert!(refusal(b"(?i)a") == Some(regex::PKind::InlineUnsupported));
+    assert!(refusal(b"\\d") == Some(regex::PKind::EscapeUnsupported));
+    assert!(refusal(b"[^a]") == Some(regex::PKind::ClassUnsupported));
+    assert!(refusal(b"\\b") == Some(regex::PKind::EscapeUnsupported));
+    // A repeat of a body that can match nothing, and one of a body that consumes nothing.
+    assert!(refusal(b"(a?)*") == Some(regex::PKind::RepeatUnsupported));
+    assert!(refusal(b"^*") == Some(regex::PKind::RepeatUnsupported));
+    assert!(refusal(b"(?<n>a)(?<n>b)") == Some(regex::PKind::NameDuplicate));
+}
+
+#[test]
+fn the_pattern_and_instruction_caps_hold() {
+    // The pattern cap is 4 KiB of bytes, before the instruction cap below it applies.
+    let mut short: Vec<u8> = Vec::new();
+    let mut k = 0;
+    while k < regex::MAX_PATTERN {
+        short.push(b'a');
+        k += 1;
+    }
+    assert!(refusal(&short) == Some(regex::PKind::TooManyInstructions));
+    short.push(b'a');
+    assert!(refusal(&short) == Some(regex::PKind::TooLong));
+    // One literal byte is one instruction, and the code also carries the two `Save`s and the
+    // `Match`, so 509 literals fill the 512 instructions exactly.
+    let mut fits: Vec<u8> = Vec::new();
+    let mut k = 0;
+    while k < 509 {
+        fits.push(b'a');
+        k += 1;
+    }
+    assert!(refusal(&fits) == None);
+    fits.push(b'a');
+    assert!(refusal(&fits) == Some(regex::PKind::TooManyInstructions));
+}
+
+#[test]
+fn the_group_and_depth_caps_hold() {
+    // 16 capture groups are the most a pattern may have; the whole match is the 17th slot pair.
+    let mut groups: Vec<u8> = Vec::new();
+    let mut k = 0;
+    while k < regex::MAX_GROUPS {
+        groups.extend_from_slice(b"(a)");
+        k += 1;
+    }
+    assert!(refusal(&groups) == None);
+    groups.extend_from_slice(b"(a)");
+    assert!(refusal(&groups) == Some(regex::PKind::TooManyGroups));
+
+    // Depth is counted in groups, and a noncapturing group nests without spending the group cap.
+    let mut deep: Vec<u8> = Vec::new();
+    let mut k = 0;
+    while k < regex::MAX_DEPTH {
+        deep.extend_from_slice(b"(?:");
+        k += 1;
+    }
+    deep.push(b'a');
+    let mut k = 0;
+    while k < regex::MAX_DEPTH {
+        deep.push(b')');
+        k += 1;
+    }
+    assert!(refusal(&deep) == None);
+    // One more pair of brackets is one level too deep.
+    let mut deeper: Vec<u8> = Vec::new();
+    deeper.extend_from_slice(b"(?:");
+    deeper.extend_from_slice(&deep);
+    deeper.push(b')');
+    assert!(refusal(&deeper) == Some(regex::PKind::TooDeep));
+}
+
+#[test]
+fn the_unit_template_and_output_caps_hold() {
+    let program = match regex::compile(b"a", b"") {
+        Ok(program) => program,
+        Err(_) => {
+            assert!(false);
+            return;
+        }
+    };
+    // A unit one byte over its cap is refused before anything is scanned.
+    let mut big: Vec<u8> = Vec::new();
+    let mut k = 0;
+    while k < regex::MAX_UNIT + 1 {
+        big.push(b'a');
+        k += 1;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let empty = read_template(&program, b"");
+    assert!(regex::replace_unit(&program, &empty, 0, &big, &mut out) == regex::LIMIT_UNIT);
+    // A template one byte over its cap, and one that fits.
+    let mut fits: Vec<u8> = Vec::new();
+    let mut k = 0;
+    while k < regex::MAX_TEMPLATE {
+        fits.push(b'X');
+        k += 1;
+    }
+    let at_cap = read_template(&program, &fits);
+    assert!(regex::replace_unit(&program, &at_cap, 0, b"a", &mut out) == regex::LIMIT_NONE);
+    fits.push(b'X');
+    let over_cap = read_template(&program, &fits);
+    assert!(regex::replace_unit(&program, &over_cap, 0, b"a", &mut out) == regex::LIMIT_TEMPLATE);
+    // A template at its cap, on a unit of `a`s, passes the output cap long before the input's end.
+    fits.pop();
+    let mut many: Vec<u8> = Vec::new();
+    let mut k = 0;
+    while k < 65536 {
+        many.push(b'a');
+        k += 1;
+    }
+    let room = read_template(&program, &fits);
+    assert!(regex::replace_unit(&program, &room, 0, &many, &mut out) == regex::LIMIT_OUTPUT);
+}
+
+#[test]
+fn the_dispatch_budget_ends_where_it_says() {
+    // `(a)` eight times is a program heavy enough to spend the 64 million dispatches inside one
+    // unit of the largest size. These two sizes are the last one that fits and the first that does
+    // not, for this program: the budget is counted in instructions, not in bytes.
+    let program = match regex::compile(b"(a)(a)(a)(a)(a)(a)(a)(a)", b"") {
+        Ok(program) => program,
+        Err(_) => {
+            assert!(false);
+            return;
+        }
+    };
+    let mut fits: Vec<u8> = Vec::new();
+    let mut k = 0;
+    while k < 3657142 {
+        fits.push(b'a');
+        k += 1;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let empty = read_template(&program, b"");
+    assert!(regex::replace_unit(&program, &empty, 0, &fits, &mut out) == regex::LIMIT_NONE);
+    fits.push(b'a');
+    assert!(regex::replace_unit(&program, &empty, 0, &fits, &mut out) == regex::LIMIT_DISPATCH);
+}
+
+// ------------------------------------------------------------------------------------------------
+// A second, independent ordered evaluator
+//
+// The engine keeps every live path at once and cuts the ones behind an accept. This walks one path
+// at a time, the way a plain backtracking engine does — the earlier way of a split first, the
+// greedy way of a repeat first — and takes the first way that reaches `Match`. The two have to
+// agree on every short unit: where a match starts and ends, what each capture holds, and which
+// empty matches count.
+
+/// How many bytes the valid scalar at a position takes, or zero when the bytes there are not one.
+/// This decodes a code point from its bytes and then checks that the bytes are the shortest way to
+/// write it, which is a different rule from the byte ranges the engine walks.
+fn reference_scalar(unit: &[u8], at: usize) -> usize {
+    let Some(&first) = unit.get(at) else {
+        return 0;
+    };
+    let width = if first < 0x80 {
+        1
+    } else if first >= 0xC2 && first <= 0xDF {
+        2
+    } else if first >= 0xE0 && first <= 0xEF {
+        3
+    } else if first >= 0xF0 && first <= 0xF4 {
+        4
+    } else {
+        0
+    };
+    if width == 0 {
+        return 0;
+    }
+    let mut value: u32 = match width {
+        1 => first as u32,
+        2 => (first & 0x1F) as u32,
+        3 => (first & 0x0F) as u32,
+        _ => (first & 0x07) as u32,
+    };
+    let mut k = 1;
+    while k < width {
+        let Some(byte) = unit.get(at + k) else {
+            return 0;
+        };
+        if *byte < 0x80 || *byte > 0xBF {
+            return 0;
+        }
+        value = (value << 6) | ((*byte & 0x3F) as u32);
+        k += 1;
+    }
+    let shortest = if value < 0x80 {
+        1
+    } else if value < 0x800 {
+        2
+    } else if value < 0x10000 {
+        3
+    } else {
+        4
+    };
+    if shortest != width {
+        return 0;
+    }
+    if value >= 0xD800 && value <= 0xDFFF {
+        return 0;
+    }
+    if value > 0x10FFFF {
+        return 0;
+    }
+    width
+}
+
+/// Enough steps for one walk: every instruction once, and one byte per step of a repeat.
+fn walk_fuel(program: &regex::Program, unit: &[u8]) -> usize {
+    4 * (program.code.len() + unit.len()) + 16
+}
+
+/// One ordered walk from `at`: the position it accepts at, and the captures it wrote.
+fn reference_walk(
+    program: &regex::Program,
+    unit: &[u8],
+    pc: usize,
+    at: usize,
+    caps: regex::Caps,
+    fuel: usize,
+) -> Option<(usize, regex::Caps)> {
+    if fuel == 0 {
+        return None;
+    }
+    let code = program.code.as_slice();
+    let first = *code.get(pc)?;
+    let second = *code.get(pc + 1)?;
+    let op = first & 0xFF;
+    let arg = first >> 8;
+    if op == regex::OP_BYTE {
+        match unit.get(at) {
+            Some(&byte) if byte as usize == arg => {
+                return reference_walk(program, unit, pc + 2, at + 1, caps, fuel - 1)
+            }
+            _ => return None,
+        }
+    }
+    if op == regex::OP_ANY {
+        let width = reference_scalar(unit, at);
+        if width == 0 {
+            return None;
+        }
+        if !program.dotall && unit.get(at) == Some(&b'\n') {
+            return None;
+        }
+        return reference_walk(program, unit, pc + 2, at + width, caps, fuel - 1);
+    }
+    if op == regex::OP_SAVE {
+        let mut next = caps;
+        if arg < regex::slots() {
+            next.slots[arg] = at;
+        }
+        return reference_walk(program, unit, pc + 2, at, next, fuel - 1);
+    }
+    if op == regex::OP_SPLIT {
+        match reference_walk(program, unit, arg, at, caps, fuel - 1) {
+            Some(hit) => return Some(hit),
+            None => return reference_walk(program, unit, second, at, caps, fuel - 1),
+        }
+    }
+    if op == regex::OP_JUMP {
+        return reference_walk(program, unit, arg, at, caps, fuel - 1);
+    }
+    if op == regex::OP_START {
+        let here = if at == 0 {
+            true
+        } else {
+            program.multiline && unit.get(at - 1) == Some(&b'\n')
+        };
+        if here {
+            return reference_walk(program, unit, pc + 2, at, caps, fuel - 1);
+        }
+        return None;
+    }
+    if op == regex::OP_END {
+        let here = if at == unit.len() {
+            true
+        } else {
+            program.multiline && unit.get(at) == Some(&b'\n')
+        };
+        if here {
+            return reference_walk(program, unit, pc + 2, at, caps, fuel - 1);
+        }
+        return None;
+    }
+    if op == regex::OP_MATCH {
+        return Some((at, caps));
+    }
+    None
+}
+
+/// The leftmost match at or after `from`: each start in turn, in its own order.
+fn reference_find(
+    program: &regex::Program,
+    unit: &[u8],
+    from: usize,
+) -> Option<(usize, usize, regex::Caps)> {
+    let mut start = from;
+    while start <= unit.len() {
+        let fuel = walk_fuel(program, unit);
+        if let Some((end, caps)) = reference_walk(program, unit, 0, start, regex::no_caps(), fuel) {
+            return Some((start, end, caps));
+        }
+        start += 1;
+    }
+    None
+}
+
+/// The bytes a group's slots name, when both are written and ordered.
+fn reference_group(out: &mut Vec<u8>, unit: &[u8], caps: &regex::Caps, group: usize) {
+    let start = caps.slots[2 * group];
+    let end = caps.slots[2 * group + 1];
+    if start == regex::NOWHERE || end == regex::NOWHERE {
+        return;
+    }
+    if start > end || end > unit.len() {
+        return;
+    }
+    if let Some(bytes) = unit.get(start..end) {
+        out.extend_from_slice(bytes);
+    }
+}
+
+/// The whole scan, as the engine documents it: leftmost matches in order, the bytes between them,
+/// and the rule that an empty match exactly where the last one ended is not yielded twice.
+fn reference_replace(program: &regex::Program, unit: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut search_start = 0;
+    let mut emitted = 0;
+    let mut last_end = regex::NOWHERE;
+    loop {
+        let Some(found) = reference_find(program, unit, search_start) else {
+            break;
+        };
+        let mut start = found.0;
+        let mut end = found.1;
+        let mut caps = found.2;
+        if start == end && last_end == end {
+            if search_start >= unit.len() {
+                break;
+            }
+            search_start += 1;
+            let Some(again) = reference_find(program, unit, search_start) else {
+                break;
+            };
+            start = again.0;
+            end = again.1;
+            caps = again.2;
+        }
+        if start > emitted {
+            if let Some(bytes) = unit.get(emitted..start) {
+                out.extend_from_slice(bytes);
+            }
+        }
+        out.push(b'<');
+        reference_group(&mut out, unit, &caps, 0);
+        out.push(b'|');
+        reference_group(&mut out, unit, &caps, 1);
+        out.push(b'|');
+        reference_group(&mut out, unit, &caps, 2);
+        out.push(b'>');
+        emitted = end;
+        search_start = end;
+        last_end = end;
+    }
+    if let Some(bytes) = unit.get(emitted..) {
+        out.extend_from_slice(bytes);
+    }
+    out
+}
+
+/// One unit built from parts, so a case can hold bytes that are not ASCII.
+fn unit_of(parts: &[&[u8]]) -> Vec<u8> {
+    let mut unit: Vec<u8> = Vec::new();
+    let mut k = 0;
+    while k < parts.len() {
+        unit.extend_from_slice(parts[k]);
+        k += 1;
+    }
+    unit
+}
+
+#[test]
+fn the_ordered_evaluator_agrees_with_the_engine() {
+    let acute: &[u8] = &[0xc3, 0xa9];
+    let crab: &[u8] = &[0xf0, 0x9f, 0xa6, 0x80];
+    let mut patterns: Vec<Vec<u8>> = Vec::new();
+    for text in [
+        &b""[..],
+        b"a",
+        b"b",
+        b"ab",
+        b"a|b",
+        b"b|a",
+        b"(a|ab)",
+        b"(ab|a)b",
+        b"a|b|ab",
+        b"a*",
+        b"a+",
+        b"a?",
+        b"b*a",
+        b"(a*)b",
+        b"((a)?b)+",
+        b"(a+)+",
+        b"(a+)?",
+        b"(a+)*",
+        b"(a)(b)?",
+        b"(a)|(b)",
+        b".|",
+        b"|.",
+        b"(?:a|b)+",
+        b"(a|b)*b",
+        b"",
+        b"^a",
+        b"a$",
+        b"^$",
+        b"^.",
+        b".$",
+        b"..",
+        b"a.",
+        b".a",
+        b"(.)(.)",
+        b".*",
+        b".+",
+    ] {
+        patterns.push(text.to_vec());
+    }
+    let mut scalar_patterns: Vec<Vec<u8>> = Vec::new();
+    scalar_patterns.push(acute.to_vec());
+    scalar_patterns.push(unit_of(&[acute, b"a"]));
+    scalar_patterns.push(unit_of(&[b"a", acute]));
+    scalar_patterns.push(unit_of(&[b"(?:", acute, b"|.)+"]));
+    scalar_patterns.push(unit_of(&[b"(.)", acute, b"?|b"]));
+    scalar_patterns.push(unit_of(&[b"^", crab, b"$"]));
+    let mut k = 0;
+    while k < scalar_patterns.len() {
+        let pattern = scalar_patterns[k].clone();
+        patterns.push(pattern);
+        k += 1;
+    }
+    let mut units: Vec<Vec<u8>> = Vec::new();
+    units.push(Vec::new());
+    let mut k = 0;
+    while k <= 3 {
+        let mut n = 0;
+        while n < (1usize << k) {
+            let mut unit: Vec<u8> = Vec::new();
+            let mut bit = 0;
+            while bit < k {
+                unit.push(if (n >> bit) % 2 == 0 { b'a' } else { b'b' });
+                bit += 1;
+            }
+            units.push(unit);
+            n += 1;
+        }
+        k += 1;
+    }
+    units.push(unit_of(&[b"aaa"]));
+    units.push(unit_of(&[b"aab"]));
+    units.push(unit_of(&[acute]));
+    units.push(unit_of(&[acute, b"a"]));
+    units.push(unit_of(&[b"a", acute]));
+    units.push(unit_of(&[acute, crab]));
+    units.push(unit_of(&[crab]));
+    units.push(unit_of(&[crab, b"b"]));
+    units.push(unit_of(&[b"a", b"\n", b"b"]));
+    units.push(unit_of(&[b"\n"]));
+    units.push(unit_of(&[b"\r", b"\n"]));
+    units.push(unit_of(&[b"a", b"\0", b"b"]));
+    units.push(unit_of(&[&[0xff], b"a"]));
+    units.push(unit_of(&[b"a", &[0xc3]]));
+    units.push(unit_of(&[&[0xe0, 0x80, 0x80]]));
+    units.push(unit_of(&[&[0xf4, 0x90, 0x80, 0x80], b"a"]));
+    let mut checked = 0;
+    let mut p = 0;
+    while p < patterns.len() {
+        let pattern = patterns[p].clone();
+        let program = match regex::compile(&pattern, b"") {
+            Ok(program) => program,
+            Err(_) => {
+                assert!(false);
+                return;
+            }
+        };
+        let mut u = 0;
+        while u < units.len() {
+            let unit = units[u].clone();
+            let engine = rewrite(&pattern, b"<$0|$1|$2>", &unit);
+            let wanted = reference_replace(&program, &unit);
+            assert!(engine == Some(wanted));
+            checked += 1;
+            u += 1;
+        }
+        p += 1;
+    }
+    // Every pattern against every unit, which is what makes this exhaustive rather than a sample.
+    assert!(checked == patterns.len() * units.len());
+}
+
+#[test]
+fn the_read_caps_end_exactly_where_they_say() {
+    // A unit may hold 8 MiB, and a run 64 MiB of them in all. The room a read has is the smaller of
+    // the two, and the limit it names is the one it ran into: a run with 8 MiB left can take one
+    // more unit, and one with less than that can take only what is left.
+    assert!(crate::read_cap(true, 0) == (regex::MAX_UNIT, regex::LIMIT_UNIT));
+    assert!(
+        crate::read_cap(true, regex::MAX_TOTAL - regex::MAX_UNIT)
+            == (regex::MAX_UNIT, regex::LIMIT_UNIT)
+    );
+    assert!(
+        crate::read_cap(true, regex::MAX_TOTAL - regex::MAX_UNIT + 1)
+            == (regex::MAX_UNIT - 1, regex::LIMIT_TOTAL)
+    );
+    assert!(crate::read_cap(true, regex::MAX_TOTAL) == (0, regex::LIMIT_TOTAL));
+    assert!(crate::read_cap(true, regex::MAX_TOTAL + 1) == (0, regex::LIMIT_TOTAL));
+    // A fixed-string run has no cap, and no limit to name.
+    assert!(crate::read_cap(false, 0) == (usize::MAX, regex::LIMIT_NONE));
+    assert!(crate::read_cap(false, regex::MAX_TOTAL * 2) == (usize::MAX, regex::LIMIT_NONE));
+}
+
+#[test]
+fn a_checked_append_stops_before_the_buffer_grows() {
+    let mut out: Vec<u8> = Vec::new();
+    // Exactly at the cap fits, and one byte past it does not.
+    assert!(regex::append_within(&mut out, b"abc", 3));
+    assert!(out == vec![b'a', b'b', b'c']);
+    assert!(regex::append_within(&mut out, b"", 3));
+    assert!(!regex::append_within(&mut out, b"d", 3));
+    // A refused append leaves the buffer as it was, which is what makes the check a bound on the
+    // growth and not a report after it.
+    assert!(out == vec![b'a', b'b', b'c']);
+    assert!(regex::append_within(&mut out, b"d", 4));
+    assert!(out == vec![b'a', b'b', b'c', b'd']);
+}

@@ -1,0 +1,499 @@
+#![dialect(Rust)]
+
+//! Packing a tree into a tar archive.
+//!
+//! [`compress`] is the whole command. In order:
+//!
+//! 1. The output's suffix picks the format -- `.tar`, `.tar.gz`, `.tgz` or `.gz` -- and the output
+//!    must not lie inside a source tree: this subset refuses that rather than deciding which of a
+//!    walk's own names is the output. A `.gz` output is also the name its own file will land under,
+//!    so that name is checked by the extraction's own policy before any source is read: an output
+//!    this subset would refuse to read back is refused before it is written.
+//! 2. [`collect`] walks every input, keeping its top-level basename, in byte order, and builds the
+//!    [`Manifest`] of what the archive will hold. Every node is a name that was opened or listed
+//!    once, and the manifest refuses a duplicate or a file that a path needs as a directory. One
+//!    listing keeps at most the entries that the manifest has left, so a directory with more names
+//!    than a command can hold is refused while it is collected rather than after it is allocated.
+//! 3. [`build`] writes the headers and payloads in the manifest's explicit order, then reads its
+//!    own archive back with [`tar::parse`] and compares it with the manifest, so a header that this
+//!    writer got wrong cannot reach a file.
+//! 4. [`publish`] makes one exclusive staging file in the output's open parent directory, writes
+//!    the bytes there, checks the length it landed, and renames it onto the output with
+//!    `RENAME_NOREPLACE`. A failure before the rename leaves the output as it was, and removes the
+//!    staging file that this call made.
+//!
+//! Every source is classified with `fstatat` before it is opened, so a pipe or a device is refused
+//! rather than opened, and the open that follows rechecks the descriptor's own kind and length.
+//! Nothing follows a symbolic link: not the walk's steps, not the files, not the output's parent.
+//!
+//! What a caller may rely on, and what it may not: the source tree, the output's parent directory
+//! and the archive itself are assumed quiescent, and no crash durability is claimed. A process that
+//! dies mid-command may leave a staging file behind; the output name is only ever made by the one
+//! rename, so it is either absent or whole.
+
+use crate::errors::{Data, Failure, Usage};
+use crate::files::{self, Terminated};
+use crate::gzip;
+use crate::limits::Limits;
+use crate::manifest::{self, Manifest, STATED_TAG};
+use crate::paths::{self, Format, Parts};
+use crate::stage;
+use crate::tar::{self, KIND_DIRECTORY, KIND_FILE};
+use std::fs::File;
+use std::fs::logged::Names;
+use std::io;
+use std::io::{Read, Write};
+use std::vec::Vec;
+
+/// The bytes that one listing of a directory keeps.
+const ENTRY_BYTES: usize = 8192;
+
+/// The bytes that one read of a payload keeps.
+const READ_BYTES: usize = 65536;
+
+/// The compression level that a gzip member is written at: the deflate default, `6`.
+const LEVEL: u8 = 6;
+
+/// Whether two byte strings hold the same bytes.
+fn same(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut at = 0;
+    while at < left.len() {
+        if left[at] != right[at] {
+            return false;
+        }
+        at += 1;
+    }
+    true
+}
+
+/// Whether it is `.` or `..`.
+fn is_dots(name: &[u8]) -> bool {
+    (name.len() == 1 && name[0] == b'.') || (name.len() == 2 && name[0] == b'.' && name[1] == b'.')
+}
+
+/// Whether `left` comes before `right` in byte order.
+fn before(left: &[u8], right: &[u8]) -> bool {
+    let mut at = 0;
+    while at < left.len() && at < right.len() {
+        if left[at] != right[at] {
+            return left[at] < right[at];
+        }
+        at += 1;
+    }
+    left.len() < right.len()
+}
+
+/// Puts the names in byte order, with an insertion sort: a listing is bounded by the entry limit,
+/// and this is the one order that two runs over one tree agree on.
+///
+/// The search compares `names[at]`, the one name being placed, with each name before it. It must be
+/// that fixed name and not `names[place]`: `place` moves, and `names[place]` is a different element
+/// at every step, so comparing it would place the name against a run of unrelated names and leave
+/// the listing out of order.
+///
+/// The crate's tests call this directly, because a directory's own listing order is the filesystem's
+/// and a fixture cannot choose it.
+pub fn sort_names(names: &mut Vec<Vec<u8>>) {
+    let mut at = 1;
+    while at < names.len() {
+        let mut place = at;
+        while place > 0 && before(&names[at], &names[place - 1]) {
+            place -= 1;
+        }
+        if place != at {
+            let name = names.remove(at);
+            names.insert(place, name);
+        }
+        at += 1;
+    }
+}
+
+/// The names inside the open directory `descriptor`, without `.` and `..`.
+///
+/// `budget` is the entries that the manifest has left: every name here makes at least one node, so
+/// a listing that reaches past the budget is refused while it is collected rather than after it has
+/// been allocated. That refuses no tree the manifest would have taken, and a directory with more
+/// names than a command can hold costs at most the budget's worth of bytes.
+#[unconfined]
+fn list(descriptor: u32, budget: usize) -> Result<Vec<Vec<u8>>, Failure> {
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    let mut buffer = [0u8; ENTRY_BYTES];
+    loop {
+        let count = files::entries(descriptor, &mut buffer)?;
+        if count == 0 {
+            return Ok(names);
+        }
+        for name in Names::new(&buffer[..count]) {
+            if is_dots(name) {
+                continue;
+            }
+            if names.len() >= budget {
+                return Err(Failure::Data(Data::TooManyEntries));
+            }
+            names.push(name.to_vec());
+        }
+    }
+}
+
+/// Walks one name that `parent` holds, and records it in the manifest.
+///
+/// `archive` is the canonical path that the entry will have, and `components` is the caller's path
+/// to the name's parent, which a later open repeats. A directory is recorded before its children,
+/// which are listed, put in byte order, and walked from the descriptor that this call opened.
+#[unconfined]
+fn collect(
+    parent: u32,
+    name: &[u8],
+    archive: &mut Vec<u8>,
+    components: &mut Vec<Vec<u8>>,
+    absolute: bool,
+    manifest: &mut Manifest,
+    sources: &mut Vec<Parts>,
+    limits: &Limits,
+) -> Result<(), Failure> {
+    let status = files::status_at_named(parent, name)?;
+
+    if status.kind == files::KIND_DIRECTORY {
+        // A directory that a source states is tagged as stated, not as implied: a second source
+        // that names it again is then the duplicate that it is.
+        manifest.add(archive.as_slice(), KIND_DIRECTORY, STATED_TAG)?;
+        let directory = files::open_dir_named(parent, name)?;
+        let opened = files::status_of_file(files::descriptor_of(&directory))?;
+        if opened.kind != files::KIND_DIRECTORY {
+            return Err(Failure::Data(Data::SourceChanged));
+        }
+        let number = files::descriptor_of(&directory);
+        let mut children = list(number, limits.entries - manifest.len())?;
+        sort_names(&mut children);
+        components.push(name.to_vec());
+        let mut at = 0;
+        while at < children.len() {
+            let keep = archive.len();
+            archive.push(b'/');
+            archive.extend_from_slice(&children[at]);
+            collect(
+                number,
+                children[at].as_slice(),
+                archive,
+                components,
+                absolute,
+                manifest,
+                sources,
+                limits,
+            )?;
+            archive.truncate(keep);
+            at += 1;
+        }
+        components.pop();
+        return Ok(());
+    }
+
+    if status.kind != files::KIND_REGULAR {
+        return Err(Failure::Data(Data::UnsupportedSource));
+    }
+    if status.size > limits.entry {
+        return Err(Failure::Data(Data::EntryTooLarge));
+    }
+    let tag = sources.len();
+    manifest.add(archive.as_slice(), KIND_FILE, tag)?;
+    let mut path: Vec<Vec<u8>> = components.clone();
+    path.push(name.to_vec());
+    sources.push(Parts {
+        absolute,
+        components: path,
+    });
+    Ok(())
+}
+
+/// Appends one source file's header and payload, and answers the payload's length.
+///
+/// The file is opened with no link in its place, the descriptor's own kind and length are checked,
+/// and the header states that length. The reads then stop at it: a file that grows past the length
+/// its header states, or that ends before it, is [`Data::SourceChanged`].
+#[unconfined]
+fn append_source(
+    out: &mut Vec<u8>,
+    path: &[u8],
+    parts: &Parts,
+    limits: &Limits,
+) -> Result<usize, Failure> {
+    let base = paths::open_base(parts)?;
+    let base_number = files::descriptor_of(&base);
+    let held = paths::walk(base_number, parts.parents())?;
+    let parent = match &held {
+        Some(directory) => files::descriptor_of(directory),
+        None => base_number,
+    };
+    let mut file = files::open_file_named(parent, parts.leaf())?;
+    let status = files::status_of_file(files::descriptor_of(&file))?;
+    if status.kind != files::KIND_REGULAR {
+        return Err(Failure::Data(Data::UnsupportedSource));
+    }
+    if status.size > limits.entry {
+        return Err(Failure::Data(Data::EntryTooLarge));
+    }
+    tar::append_header(out, path, KIND_FILE, status.size, limits)?;
+    let mut total = 0;
+    let mut buffer = [0u8; READ_BYTES];
+    loop {
+        let count = match file.read(&mut buffer) {
+            Ok(count) => count,
+            // The kernel's refusal is the kernel's answer; a source that merely changed is caught by
+            // the counts below.
+            Err(error) => return Err(Failure::Io(error)),
+        };
+        if count == 0 {
+            break;
+        }
+        if total + count > status.size {
+            return Err(Failure::Data(Data::SourceChanged));
+        }
+        total += count;
+        tar::append_raw(out, &buffer[..count], limits)?;
+    }
+    if total != status.size {
+        return Err(Failure::Data(Data::SourceChanged));
+    }
+    tar::append_padding(out, limits)?;
+    Ok(status.size)
+}
+
+/// The archive that the manifest describes, checked against itself.
+///
+/// `locations` is indexed by a node's tag: it is where that file's bytes are on disk.
+#[unconfined]
+fn build(manifest: &Manifest, locations: &[Parts], limits: &Limits) -> Result<Vec<u8>, Failure> {
+    let mut archive: Vec<u8> = Vec::new();
+    let mut expected: Vec<(Vec<u8>, u8, usize)> = Vec::new();
+    let mut at = 0;
+    while at < manifest.order().len() {
+        let node = manifest.node(manifest.order()[at]);
+        if node.kind == KIND_DIRECTORY {
+            tar::append_header(&mut archive, &node.path, KIND_DIRECTORY, 0, limits)?;
+            expected.push((node.path.clone(), KIND_DIRECTORY, 0));
+        } else {
+            let size = append_source(&mut archive, &node.path, &locations[node.tag], limits)?;
+            expected.push((node.path.clone(), KIND_FILE, size));
+        }
+        at += 1;
+    }
+    tar::append_end(&mut archive, limits)?;
+
+    // The writer's own check: read the archive back, and compare it with the manifest.
+    let parsed = tar::parse(&archive, limits)?;
+    if parsed.entries.len() != expected.len() {
+        return Err(Failure::Data(Data::GeneratedMismatch));
+    }
+    let mut index = 0;
+    while index < expected.len() {
+        let entry = &parsed.entries[index];
+        let (path, kind, size) = &expected[index];
+        if !same(&entry.path, path) || entry.kind != *kind || entry.size != *size {
+            return Err(Failure::Data(Data::GeneratedMismatch));
+        }
+        index += 1;
+    }
+    Ok(archive)
+}
+
+/// Writes `bytes` into an exclusive staging file inside the open directory `parent`.
+///
+/// `exclude` is the output's own leaf, so the staging name is never the name that the rename below
+/// publishes onto. `cap` is the limit that these bytes are held to, and `over` is the refusal that
+/// reaching it answers. A failure while the bytes are written removes the staging file that this
+/// call made, so the only name it ever leaves is the one that the rename publishes.
+#[unconfined]
+fn staged_copy(
+    parent: u32,
+    exclude: &[u8],
+    bytes: &[u8],
+    cap: usize,
+    over: Data,
+) -> Result<(Vec<u8>, File), Failure> {
+    let (name, mut file) = stage::create_file(parent, exclude)?;
+    if let Err(failure) = write_staged(&mut file, bytes, cap, over) {
+        let _ = files::remove_file_name(parent, &name);
+        return Err(failure);
+    }
+    Ok((name, file))
+}
+
+/// Writes the archive into the staging file, and checks the length it landed.
+#[unconfined]
+fn write_staged(file: &mut File, bytes: &[u8], cap: usize, over: Data) -> Result<(), Failure> {
+    if bytes.len() > cap {
+        return Err(Failure::Data(over));
+    }
+    file.write_all(bytes)?;
+    let status = files::status_of_file(files::descriptor_of(file))?;
+    if status.size != bytes.len() {
+        return Err(Failure::Data(Data::GeneratedMismatch));
+    }
+    Ok(())
+}
+
+/// Publishes the archive: one staging file, and one rename onto the output's own name.
+///
+/// `cap` and `over` are the bound that these bytes are held to -- the archive limit for a tar, and
+/// the raw limit for a member, whose compressed bytes a reader bounds the same way -- and the
+/// refusal that reaching it answers.
+#[unconfined]
+fn publish(output: &[u8], bytes: &[u8], cap: usize, over: Data) -> Result<(), Failure> {
+    // The cap is checked before the staging name exists: a refused write makes no name at all.
+    if bytes.len() > cap {
+        return Err(Failure::Data(over));
+    }
+    let (parent, leaf) = paths::resolve_parent(output)?;
+    let number = files::descriptor_of(&parent);
+    // The staging file stays open through the rename: Linux moves the name, not the open file.
+    let (staging, _file) = match staged_copy(number, &leaf, bytes, cap, over) {
+        Ok(it) => it,
+        Err(failure) => return Err(failure),
+    };
+    match files::rename_no_replace_named(number, &staging, &leaf) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = files::remove_file_name(number, &staging);
+            Err(Failure::Io(error))
+        }
+    }
+}
+
+/// One gzip member over `data`, in a buffer of the format's own bound.
+///
+/// The buffer is [`gzip::frame_bound`]'s answer for this length, which is the deflate stream's own
+/// bound plus the ten header bytes and the eight trailer bytes: the number is taken before the
+/// allocation, so a payload that this crate cannot frame is refused before anything is reserved.
+/// The length it is taken from is the generated payload's, which [`build`] already bounded by
+/// `limits.archive`, and the bound's arithmetic stays well inside `usize` (64 MiB plus five bytes
+/// per 65535 and eighteen), so the allocation is the format's bound on an already bounded payload
+/// and a caller that narrows a limit only narrows it.
+#[unconfined]
+fn gzipped(data: &[u8], limits: &Limits) -> Result<Vec<u8>, Failure> {
+    if data.len() > limits.archive {
+        return Err(Failure::Data(Data::ArchiveTooLarge));
+    }
+    let room = gzip::frame_bound(data.len());
+    let mut member: Vec<u8> = vec![0u8; room];
+    let written = gzip::encode(data, LEVEL, &mut member);
+    member.truncate(written);
+    Ok(member)
+}
+
+/// Runs the `compress` command.
+///
+/// The output's suffix picks the path: `.tar` writes the tar alone, `.tar.gz` and `.tgz` write that
+/// same tar and then one gzip member over it, and `.gz` writes one member over the one regular file
+/// that it was given. A `.gz` output's basename, stripped of its suffix, is the name that the
+/// member's file will land under when this crate reads it, so [`paths::member_name_of`] checks it
+/// before a source is read: an empty name, `.`, `..`, a colon or any other byte that the extraction
+/// refuses is [`Data::BadPath`], and nothing is staged or published. The tar of a tar-bearing output
+/// goes through [`build`], which reads its own
+/// bytes back with the parser before they are framed, so a compressed archive is made from a tar
+/// that passed every check a reader makes -- the compression is around the validated bytes, not
+/// instead of them.
+///
+/// The bound that a written archive is held to is the one that a read of the same archive is held
+/// to: a member's compressed bytes are at most `limits.raw` bytes, since that is the number a
+/// reader bounds the file it opens, and a plain tar is at most the narrower of `limits.raw` and
+/// `limits.archive`, since its own reader reads it through [`paths::read_file`] and then bounds the
+/// parsed archive. A tar that would be larger than either is [`Data::ArchiveTooLarge`], and a member
+/// larger than the raw bound is [`Data::CompressedTooLarge`], which is the same refusal a reader
+/// answers, so this writer never publishes an archive that this subset would not read back. The tar
+/// inside a member is built against `limits.archive` and then framed; only the member's own bytes
+/// are held to `limits.raw`.
+#[unconfined]
+pub fn compress(inputs: &[Vec<u8>], output: &[u8], limits: &Limits) -> Result<(), Failure> {
+    let Some(format) = paths::format_of(output) else {
+        return Err(Failure::Usage(Usage::NotTar));
+    };
+    // One member holds one file: the tar that `.gz` does not name is the one it does not write.
+    if format == Format::Gzipped && inputs.len() != 1 {
+        return Err(Failure::Usage(Usage::OperandCount));
+    }
+    // A `.gz` member's file lands under the output's own basename, so that name is the extraction's
+    // policy to refuse: it is asked before a source is read, so a name this subset would not read
+    // back makes no archive, no staging file and no read of anything.
+    if format == Format::Gzipped {
+        paths::member_name_of(output, limits)?;
+    }
+    let Some(wanted) = paths::absolute_of(output) else {
+        return Err(Failure::Usage(Usage::BadName));
+    };
+    let mut at = 0;
+    while at < inputs.len() {
+        let parts = paths::parse(&inputs[at])?;
+        let placed = match paths::absolute(&parts) {
+            Ok(text) => text,
+            Err(_) => return Err(Failure::Usage(Usage::BadName)),
+        };
+        if manifest::below(wanted.as_slice(), placed.as_slice()) {
+            return Err(Failure::Usage(Usage::OutputInSource));
+        }
+        at += 1;
+    }
+
+    let payload = match format {
+        Format::Gzipped => paths::read_regular(
+            &inputs[0],
+            limits.entry,
+            Data::EntryTooLarge,
+            Data::NotSingleFile,
+        )?,
+        _ => tree(inputs, limits)?,
+    };
+    if format.is_gzipped() {
+        let member = gzipped(&payload, limits)?;
+        return publish(output, &member, limits.raw, Data::CompressedTooLarge);
+    }
+    // A plain tar is read back with `paths::read_file`, which bounds it by `limits.raw`, so the
+    // narrower of the two is the one this writer publishes under: this crate never writes a `.tar`
+    // that its own reader would refuse as too large. The generated tar may still use the wider
+    // `limits.archive` while it is built, which is why a compressible tree between the two numbers
+    // is refused at publication rather than while it is written.
+    let cap = if limits.raw < limits.archive {
+        limits.raw
+    } else {
+        limits.archive
+    };
+    publish(output, &payload, cap, Data::ArchiveTooLarge)
+}
+
+/// The tar that these inputs make: [`collect`] what each one holds, then [`build`] the archive.
+///
+/// `manifest` is what the archive holds; `locations` is where each file's bytes are, in the caller's
+/// own terms, which the writer opens again to read them.
+#[unconfined]
+fn tree(inputs: &[Vec<u8>], limits: &Limits) -> Result<Vec<u8>, Failure> {
+    let mut manifest = Manifest::new(*limits);
+    let mut locations: Vec<Parts> = Vec::new();
+    let mut index = 0;
+    while index < inputs.len() {
+        let parts = paths::parse(&inputs[index])?;
+        let base = paths::open_base(&parts)?;
+        let base_number = files::descriptor_of(&base);
+        let held = paths::walk(base_number, parts.parents())?;
+        let parent = match &held {
+            Some(directory) => files::descriptor_of(directory),
+            None => base_number,
+        };
+        let mut archive: Vec<u8> = Vec::new();
+        let mut components: Vec<Vec<u8>> = parts.parents().to_vec();
+        archive.extend_from_slice(parts.leaf());
+        collect(
+            parent,
+            parts.leaf(),
+            &mut archive,
+            &mut components,
+            parts.absolute,
+            &mut manifest,
+            &mut locations,
+            limits,
+        )?;
+        index += 1;
+    }
+    build(&manifest, &locations, limits)
+}

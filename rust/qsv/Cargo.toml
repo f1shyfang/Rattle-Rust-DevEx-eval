@@ -1,0 +1,12 @@
+[package]
+name = "qsv"
+version = "0.1.0"
+edition = "2021"
+description = "Bounded streaming CSV count, select and slice"
+publish = false
+
+[[bin]]
+name = "qsv"
+path = "src/main.rs"
+
+[dependencies]

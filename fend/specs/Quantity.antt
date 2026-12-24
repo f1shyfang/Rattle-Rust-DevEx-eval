@@ -1,0 +1,34 @@
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleIntegers.Integer use negsuc, pos, ℤ, ◌≤ℤ◌
+from std.Path use ◌≡◌
+
+-- ## What a dimension exponent promises
+
+-- The largest magnitude of a dimension exponent. A length, mass or time exponent is held in an
+-- `i32`, but no value of one is outside `[-32, 32]`: that bound is what makes every sum and product
+-- of two exponents stay inside the `i32` that holds them, and it is the same bound that
+-- `number.specs.pow_limit` puts on an exponent.
+abbrev pub dim_limit : ℕ
+dim_limit = 32
+
+-- A dimension exponent within that bound, written for an `i32` as `ℤ`.
+--
+-- `negsuc 31` is `-32`, which is `-(31 + 1)`: `negsuc n` is one below `-n`, and that is how `ℤ`
+-- spells a negative number.
+abbrev pub exp_bounded : ℤ → Type 0
+exp_bounded e = (negsuc 31 ≤ℤ e) × (e ≤ℤ pos dim_limit)
+
+-- Two dimension vectors that are the same: the three exponents agree, so a conversion between them
+-- is a change of display only.
+abbrev pub same_dim : ℤ → ℤ → ℤ → ℤ → ℤ → ℤ → Type 0
+same_dim l₁ m₁ t₁ l₂ m₂ t₂ = (l₁ ≡ l₂) × (m₁ ≡ m₂) × (t₁ ≡ t₂)
+
+-- A dimension vector is scalar when all three exponents are zero, which is when a quantity is a
+-- plain number and its display carries no unit text.
+abbrev pub scalar_dim : ℤ → ℤ → ℤ → Type 0
+scalar_dim l m t = (l ≡ pos zero) × (m ≡ pos zero) × (t ≡ pos zero)
+
+-- The scale of one unit is an exact fraction of the SI value, so a quantity's canonical magnitude is
+-- in SI base units and a display only divides by a scale that came from this table. A display of
+-- several factors multiplies their powered scales, and every one of them is an exact positive
+-- fraction, so the divisor of that division is never zero.

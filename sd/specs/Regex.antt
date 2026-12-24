@@ -1,0 +1,351 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- ## What a compiled pattern is
+--
+-- `src/regex/program.rt` keeps a program as two words for each instruction; this file names the
+-- instruction itself, so that the meaning of a walk can be written down and run. The two are the
+-- same shapes: `byte` is `OP_BYTE`'s byte, `klass` carries the class's members rather than a bitmap
+-- index, and `accept` is `OP_MATCH`.
+--
+-- The file is a specification, not a proof of the engine. What it gives is an executable meaning:
+-- the ordered walk below is a plain depth-first evaluator over the same instruction set, written
+-- apart from the threads of `src/regex/vm.rt`, so that the two can be compared. The obligations in
+-- `proofs/Regex.antt` are about the pieces here that can be checked on their own: a capture set has
+-- the slots it was given and keeps its length when one of them is written, a span a walk reports is
+-- ordered, a jump target the validity check accepts is a position the code has, and an append that
+-- is checked against a cap keeps the output inside it. No claim of equality between this walk and
+-- the engine's threads is made in either direction, and none that a position a walk reports lies
+-- inside the unit it walked.
+
+pub data Instr : Type 0 where
+  byte : ℕ → Instr
+  klass : List ℕ → Instr
+  any : Instr
+  split : ℕ → ℕ → Instr
+  jump : ℕ → Instr
+  save : ℕ → Instr
+  start : Instr
+  finish : Instr
+  accept : Instr
+
+-- A capture set: one slot for each capture start and end, in opening order, and slot 0 and 1 for
+-- the whole match. A slot no group wrote holds `None`, which is how `NOWHERE` is meant: no
+-- position is `None`, so a span made of unwritten slots names nothing.
+abbrev pub Caps : Type 0
+Caps = List (Option ℕ)
+
+-- ## Looking things up
+--
+-- Every lookup answers `None` past the end instead of running off it, which is the bound the engine
+-- checks with `get`. `proofs/Regex.antt` proves that a position a lookup answers for is inside the
+-- list it answered from.
+
+unfoldable pub at-instr : List Instr → ℕ → Option Instr
+at-instr [] k = None
+at-instr (x ∷ xs) zero = Some x
+at-instr (x ∷ xs) (suc k) = at-instr xs k
+
+unfoldable pub at-byte : List ℕ → ℕ → Option ℕ
+at-byte [] k = None
+at-byte (x ∷ xs) zero = Some x
+at-byte (x ∷ xs) (suc k) = at-byte xs k
+
+-- A slot's value, when the capture set has that slot.
+unfoldable pub at-slot : Caps → ℕ → Option ℕ
+at-slot [] k = None
+at-slot (x ∷ xs) zero = x
+at-slot (x ∷ xs) (suc k) = at-slot xs k
+
+-- Writes one slot, and leaves the set alone when it has no such slot: a set is as long as it was,
+-- whether or not the slot was one of its own. That is the engine's `set_slot`, which writes nothing
+-- when the index is not a slot, and the walk below never has to know how long a set is to write one.
+unfoldable pub set-slot : ℕ → Option ℕ → Caps → Caps
+set-slot zero v [] = []
+set-slot zero v (x ∷ xs) = v ∷ xs
+set-slot (suc k) v [] = []
+set-slot (suc k) v (x ∷ xs) = x ∷ set-slot k v xs
+
+-- `n` written-slots, which is what a search starts from: no group has written anything.
+unfoldable pub none-slots : ℕ → Caps
+none-slots zero = []
+none-slots (suc k) = None ∷ none-slots k
+
+-- How many slots a match carries: two for each group and two for the whole match, sixteen groups.
+abbrev pub slot-count : ℕ
+slot-count = 34
+
+-- ## Spans
+--
+-- A group's span is the pair of positions its two slots name, and it stands only when both are
+-- written and in order. A span is what a replacement copies, and `span-in-unit` is the shape the
+-- engine's `captured` also checks before it copies.
+
+unfoldable pub ordered-span : Option ℕ → Option ℕ → Option (ℕ × ℕ)
+ordered-span None hi = None
+ordered-span (Some lo) None = None
+ordered-span (Some lo) (Some hi) = cond (leb lo hi) (Some (lo, hi)) None
+
+unfoldable pub span-of : Caps → ℕ → Option (ℕ × ℕ)
+span-of caps g = ordered-span (at-slot caps (2 * g)) (at-slot caps (suc (2 * g)))
+
+-- Whether a span lies inside a unit of `n` bytes.
+pub span-in-unit : ℕ → Option (ℕ × ℕ) → Bool
+span-in-unit n None = true
+span-in-unit n (Some p) = leb p.0 n && leb p.1 n
+
+-- ## UTF-8, as the engine walks it
+--
+-- `.` takes one valid scalar, and the engine walks its bytes one position at a time with the range
+-- the next byte must be in. These functions are the same rule over the whole scalar at once: the
+-- width a leading byte starts, `0` when the bytes there are not a scalar, and the narrowed range
+-- UTF-8 puts on the second byte when the leading one rules out an overlong form, a surrogate or a
+-- value above `10FFFF`.
+
+pub between : ℕ → ℕ → ℕ → Bool
+between lo hi x = leb lo x && leb x hi
+
+pub pick : ℕ → Bool → ℕ
+pick w ok = cond ok w 0
+
+pub second-lo : ℕ → ℕ
+second-lo b =
+  cond (eqb b 224) 160
+    (cond (eqb b 237) 128 (cond (eqb b 240) 144 (cond (eqb b 244) 128 128)))
+
+pub second-hi : ℕ → ℕ
+second-hi b =
+  cond (eqb b 224) 191
+    (cond (eqb b 237) 159 (cond (eqb b 240) 191 (cond (eqb b 244) 143 191)))
+
+-- Whether the byte at a position is in a range, which is false past the end.
+pub byte-in : List ℕ → ℕ → ℕ → ℕ → Bool
+byte-in unit at lo hi = elim (at-byte unit at) [ | None ↦ false | Some b ↦ between lo hi b ]
+
+-- Whether `k` continuation bytes after a leading byte at `at` are where that scalar has them: the
+-- first in the narrowed range, the rest in `128`..`191`.
+pub cont-ok : List ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+cont-ok unit at lo hi zero = true
+cont-ok unit at lo hi (suc k) =
+  byte-in unit (suc at) lo hi && cont-ok unit (suc at) 128 191 k
+
+pub wide : List ℕ → ℕ → ℕ → ℕ
+wide unit at b =
+  cond (ltb b 128) 1
+    (cond (between 194 223 b) (pick 2 (cont-ok unit at 128 191 1))
+      (cond (between 224 239 b) (pick 3 (cont-ok unit at (second-lo b) (second-hi b) 2))
+        (cond (between 240 244 b) (pick 4 (cont-ok unit at (second-lo b) (second-hi b) 3)) 0)))
+
+pub utf8-width : List ℕ → ℕ → ℕ
+utf8-width unit at = elim (at-byte unit at) [ | None ↦ 0 | Some b ↦ wide unit at b ]
+
+-- ## The whole program
+--
+-- The two flags that decide what `.`, `^` and `$` mean, and the unit the walk runs over.
+pub record Machine : Type 0 where
+  code : List Instr
+  unit : List ℕ
+  dotall : Bool
+  multiline : Bool
+
+-- What `.` takes at a position: one scalar, and a line feed only when `s` says so.
+pub any-width : Machine → ℕ → ℕ
+any-width m at =
+  elim (at-byte m.unit at)
+    [ | None ↦ 0
+      | Some b ↦ cond (eqb b 10) (pick (utf8-width m.unit at) m.dotall) (utf8-width m.unit at) ]
+
+-- Whether `^` holds at a position: the start of the unit, or, in multiline mode, just after a line
+-- feed.
+pub line-start : Machine → ℕ → Bool
+line-start m at =
+  cond (eqb at 0) true
+    (cond m.multiline
+      (elim (at-byte m.unit (at - 1)) [ | None ↦ false | Some b ↦ eqb b 10 ])
+      false)
+
+-- Whether `$` holds at a position: the end of the unit, or, in multiline mode, just before a line
+-- feed.
+pub line-end : Machine → ℕ → Bool
+line-end m at =
+  cond (eqb at (length m.unit)) true
+    (cond m.multiline
+      (elim (at-byte m.unit at) [ | None ↦ false | Some b ↦ eqb b 10 ])
+      false)
+
+unfoldable pub member : List ℕ → ℕ → Bool
+member [] x = false
+member (y ∷ ys) x = cond (eqb y x) true (member ys x)
+
+-- ## The ordered walk
+--
+-- `walk` follows one path at a time, in the order an ordered backtracking engine tries them: the
+-- first target of a split before the second, which is the greedy way of a repeat and the earlier
+-- way of an alternation. That order is the whole meaning of "first alternative completing", so the
+-- first way that reaches `accept` is the match. The fuel bounds the walk, and `None` means this
+-- path could not match within it.
+--
+-- The walk is the paths of the bytecode: two runs that reach the same instruction at the same
+-- position with the same slots have the same future, which is what lets the engine deduplicate
+-- them, and what makes this walk the meaning of each of them.
+
+pub dispatch :
+  (m : Machine) →
+  Option Instr →
+  (ℕ → ℕ → Caps → Option (ℕ × Caps)) →
+  ℕ → ℕ → Caps → Option (ℕ × Caps)
+dispatch m None go pc at caps = None
+dispatch m (Some i) go pc at caps =
+  elim i
+    [ | byte b ↦
+        elim (at-byte m.unit at)
+          [ | None ↦ None
+            | Some x ↦ cond (eqb b x) (go (suc pc) (suc at) caps) None ]
+      | klass members ↦
+        elim (at-byte m.unit at)
+          [ | None ↦ None
+            | Some x ↦ cond (member members x) (go (suc pc) (suc at) caps) None ]
+      | any ↦
+        cond (eqb (any-width m at) 0) None (go (suc pc) (at + any-width m at) caps)
+      | split p q ↦ elim (go p at caps) [ | None ↦ go q at caps | Some hit ↦ Some hit ]
+      | jump p ↦ go p at caps
+      | save k ↦ go (suc pc) at (set-slot k (Some at) caps)
+      | start ↦ cond (line-start m at) (go (suc pc) at caps) None
+      | finish ↦ cond (line-end m at) (go (suc pc) at caps) None
+      | accept ↦ Some (at, caps) ]
+
+-- Enough steps for one walk of a unit, over a code the emitter produces.
+--
+-- The emitter never closes a loop out of instructions that move without taking a byte: a `split`
+-- that points back at itself and a `jump` that closes a cycle of such instructions are both things
+-- `valid-code` permits and `emit.rt` does not write. On such a code a path visits each instruction
+-- at most once at each position, because the only way to come back to an instruction without taking
+-- a byte would be a cycle among instructions that take none. So a path is a list of
+-- instruction/position pairs with no pair twice, and there are `length code` instructions and
+-- `length unit + 1` positions: their product counts the pairs, and that is the fuel.
+--
+-- A sum of the two would not do. A chain of `length code` jumps at one position costs `length code`
+-- steps, and a sum that counts the instructions once covers such a chain once in a whole walk,
+-- where a program that carries a long chain of epsilon instructions spends it at every position.
+-- The product covers the same chain at each of them. That is the reading this fuel is meant for: a
+-- walk of the code the engine emits, not of any code `valid-code` happens to accept.
+--
+-- One step of the walk dispatches one instruction at one position, so the pairs bound the steps;
+-- the `+ 1` and the `16` are slack past that count, and nothing here needs them to be exact.
+pub walk-fuel : Machine → ℕ
+walk-fuel m = (length m.code + 1) * (length m.unit + 1) + 16
+
+pub walk :
+  (m : Machine) → (pc : ℕ) (at : ℕ) (caps : Caps) → ℕ → Option (ℕ × Caps)
+walk m pc at caps zero = None
+walk m pc at caps (suc fuel) =
+  dispatch m (at-instr m.code pc) (λ p a c. walk m p a c fuel) pc at caps
+
+-- ## What a search reports
+--
+-- Three outcomes and no others: a match with its span and its captures, no match anywhere at or
+-- after the start, and a search that stopped with its steps unspent. The engine's `OUT_NONE`,
+-- `OUT_FOUND` and `OUT_BUDGET` are these three, and `Search` carries the same slots.
+
+pub data Outcome : Type 0 where
+  no-match : Outcome
+  budget : Outcome
+  found : ℕ → ℕ → Caps → Outcome
+
+-- The leftmost match at or after `from`: the start positions in order, each walked in order, and
+-- the first one that accepts wins. A start that cannot match moves to the next position, and the
+-- search's own fuel counts those starts, one each, so it runs out only after a start for every
+-- position from `from` to the end of the unit. A search that spends those steps before then reports
+-- `budget`.
+--
+-- `budget` is the same outcome as the engine's `OUT_BUDGET`, and it means the same thing -- the
+-- answer is unknown, not "no match" -- but the counts are not the same count. This search spends a
+-- start per position, and each walk of a start carries its own `walk-fuel`; the engine spends one
+-- dispatch per instruction it runs and refuses the unit at `MAX_DISPATCH`. That the two budgets
+-- fall in the same place, or that a walk here runs the same instructions the engine's threads run,
+-- is not written down anywhere in this file or in `proofs/Regex.antt`; the tests are the evidence
+-- that the three outcomes come out the same way on the inputs they cover.
+pub search-ordered : Machine → ℕ → ℕ → Outcome
+search-ordered m from zero = budget
+search-ordered m from (suc fuel) =
+  cond (ltb (length m.unit) from) no-match
+    (elim (walk m 0 from (none-slots slot-count) (walk-fuel m))
+      [ | None ↦ search-ordered m (suc from) fuel
+        | Some hit ↦ found from hit.0 hit.1 ])
+
+-- ## Checked growth
+--
+-- `append_within` in `src/regex/program.rt` is the one place output grows: it adds the check before
+-- the growth, so a run that would pass its cap stops instead. This is that function, with the cap
+-- as an argument so that a lemma about it can be stated. `proofs/Regex.antt` proves that an append
+-- this accepts leaves the output no longer than the cap, that an accepted append is the output
+-- followed by the bytes, and that a refused one gives the output back unchanged -- the three
+-- clauses `append_within` carries.
+--
+-- The arithmetic is not quite the engine's. This adds two lengths; the engine adds them with
+-- `program::sum`, which wraps at the top of a `usize`, and that is why the engine's clause reads
+-- `(length out + length bytes) % 2^64 ≤ cap` rather than a plain comparison. The two agree while
+-- the lengths are below that top, and `proofs/Regex.antt`'s `accepts-sum-agrees` says so as a
+-- conditional: neither file proves that the caps keep every length there -- they do, a unit is at
+-- most 8 MiB and an output at most 64 MiB, but that is a fact about the callers.
+
+unfoldable pub checked-append : (cap : ℕ) → List ℕ → List ℕ → List ℕ
+checked-append cap out bytes =
+  cond (leb (length out + length bytes) cap) (out ++ bytes) out
+
+-- Whether the append is accepted, which is the side condition the engine checks.
+unfoldable pub accepts-append : (cap : ℕ) → List ℕ → List ℕ → Bool
+accepts-append cap out bytes = leb (length out + length bytes) cap
+
+-- ## Validated bytecode
+--
+-- `program.rt`'s `valid` is what says a program may run: a jump target inside the code, a save slot
+-- inside the capture set, a class inside its table. This is the same check over the named
+-- instructions, and it is what makes the lookups above answer inside the lists they answer from.
+-- The class table is not here: a class carries its members, so there is no index to check.
+--
+-- The two checks are not the same one, and neither is derived from the other here. `valid` reads a
+-- code of two-word instructions and asks a jump target to be an instruction boundary as well as
+-- inside the code (`inside` asks `at % 2 == 0`); `target-in` below asks only that the target is
+-- inside. So a code the engine accepts passes a stricter test than this one, instruction by
+-- instruction; the extra half is what `inside` adds. What `proofs/Regex.antt` proves about this
+-- check is about the walk's lookups: `valid-code-at` says an instruction a valid code holds is one
+-- `valid-instr` accepts against the whole code, and `target-in-bounds` turns that into a position
+-- the code has. The step from `valid` to `valid-code` -- a predicate over the two-word encoding,
+-- and a loop invariant in `proofs/Invariants.antt` saying the checked prefix satisfies it -- is not
+-- written, and `regex-program-valid`'s `loop-pc` is `⊤` for want of it.
+
+
+unfoldable pub target-in : List Instr → ℕ → Bool
+target-in code k = ltb k (length code)
+
+unfoldable pub valid-instr : List Instr → Instr → Bool
+valid-instr code i =
+  elim i
+    [ | byte b ↦ leb b 255
+      | klass members ↦ true
+      | any ↦ true
+      | split p q ↦ target-in code p && target-in code q
+      | jump p ↦ target-in code p
+      | save k ↦ ltb k slot-count
+      | start ↦ true
+      | finish ↦ true
+      | accept ↦ true ]
+
+-- `valid-instr` takes the code a target has to land in, and every walk below reads its targets
+-- against the whole code, not against the rest of the list from where the instruction stands. So
+-- the check carries that whole code down with it: `valid-from whole code` asks `valid-instr whole`
+-- of each instruction of `code`. Checking a suffix against itself instead would refuse a jump into
+-- the part of the code it came from, which is the ordinary way a loop is written.
+unfoldable pub valid-from : (whole : List Instr) → (code : List Instr) → Bool
+valid-from whole [] = true
+valid-from whole (x ∷ xs) = valid-instr whole x && valid-from whole xs
+
+-- A code is valid when its every instruction is, each read against the code itself.
+unfoldable pub valid-code : List Instr → Bool
+valid-code code = valid-from code code

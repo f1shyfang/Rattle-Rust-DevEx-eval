@@ -1,0 +1,697 @@
+#![dialect(Rust)]
+
+//! Exact digit text for a number, and the unit text of a quantity.
+//!
+//! # What the text says
+//!
+//! `to_decimal` writes the value exactly whenever its decimal expansion ends, and otherwise writes
+//! ten fraction digits rounded up when the rest of the value is at least a half, with the word
+//! `approx. ` in front. That is what the Rust fend does, including two oddities that come out of its
+//! buffering of trailing zero digits, which a rewrite has to keep to stay comparable:
+//!
+//! * `2/30000000000` is `approx. 1`: the first ten fraction digits are all zero, so no digit is
+//!   printed, and the round-up digit then raises the integer part from `0` to `1`.
+//! * `29999999999/30000000000` is `approx. 1.0000000000`: carrying through ten nines keeps the ten
+//!   digits that were printed, rather than dropping them.
+//!
+//! `to_fraction` writes `numerator/denominator`, and a whole number as its digits alone, which is
+//! what fend's `to fraction` asks for.
+//!
+//! The arithmetic here runs in the Rust dialect, where a `+` that would overflow aborts instead of
+//! asking for a proof. Nothing in this module is proved: the tests in `tests.rt` compare its text
+//! with the Rust fend's, byte for byte. The arithmetic that *is* proved lives in `number.rt`.
+
+use crate::number::Num;
+
+/// The number of fraction digits that the approximate decimal form prints.
+pub const PLACES: usize = 10;
+
+/// The largest number of fraction digits that an exact decimal form prints. A canonical denominator
+/// is at most `10^18`, so its expansion ends within 60 digits.
+const EXACT_DIGITS: usize = 64;
+
+/// Appends the decimal digits of `value`, most significant first.
+fn push_digits(out: &mut Vec<u8>, value: u128) {
+    let mut buffer = [0u8; 40];
+    let mut rest = value;
+    let mut held = 0usize;
+    loop {
+        buffer[held] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        held += 1;
+        if rest == 0 {
+            break;
+        }
+    }
+    while held > 0 {
+        held -= 1;
+        out.push(buffer[held]);
+    }
+}
+
+/// Whether `den` has no prime factors besides 2 and 5, so that `mag / den` has a finite expansion.
+fn terminating(den: u128) -> bool {
+    let mut rest = den;
+    while rest % 2 == 0 {
+        rest /= 2;
+    }
+    while rest % 5 == 0 {
+        rest /= 5;
+    }
+    rest == 1
+}
+
+/// The exact decimal digits of `mag / den`, as the integer part's digits and the fraction part's
+/// digits with no trailing zero. `None` when the expansion does not end.
+fn exact_parts(mag: u128, den: u128) -> Option<(Vec<u8>, Vec<u8>)> {
+    if !terminating(den) {
+        return None;
+    }
+    let mut integer = Vec::new();
+    push_digits(&mut integer, mag / den);
+    let mut fraction = Vec::new();
+    let mut rest = mag % den;
+    for _ in 0..EXACT_DIGITS {
+        if rest == 0 {
+            break;
+        }
+        let scaled = rest * 10;
+        let digit = scaled / den;
+        rest = scaled - digit * den;
+        fraction.push(b'0' + digit as u8);
+    }
+    Some((integer, fraction))
+}
+
+/// Adds one to the last digit of `digits`, which holds no sign, carrying to the left and skipping the
+/// decimal point, and putting a `1` in front when every digit was a nine.
+fn round_up(digits: &mut Vec<u8>) {
+    let mut index = digits.len();
+    loop {
+        if index == 0 {
+            digits.insert(0, b'1');
+            return;
+        }
+        index -= 1;
+        let digit = digits[index];
+        if digit == b'.' {
+            continue;
+        }
+        if digit < b'9' {
+            digits[index] = digit + 1;
+            return;
+        }
+        digits[index] = b'0';
+    }
+}
+
+/// The value as decimal text: exact when its expansion ends, and `approx. ` with ten fraction digits
+/// otherwise.
+pub fn to_decimal(value: &Num) -> Vec<u8> {
+    let (negative, mag, den) = value.parts();
+    let mut out = Vec::new();
+    if mag == 0 {
+        out.push(b'0');
+        return out;
+    }
+    if let Some((integer, fraction)) = exact_parts(mag, den) {
+        if negative {
+            out.push(b'-');
+        }
+        out.extend_from_slice(&integer);
+        if !fraction.is_empty() {
+            out.push(b'.');
+            out.extend_from_slice(&fraction);
+        }
+        return out;
+    }
+    // The approximate form. Upstream prints the integer part at the first digit that is not zero and
+    // holds the zeros before it, so a value whose first ten fraction digits are all zero prints no
+    // fraction digits at all.
+    let mut integer = Vec::new();
+    push_digits(&mut integer, mag / den);
+    let mut rest = mag % den;
+    let mut held_zeros = 0usize;
+    let mut started = false;
+    let mut digits: Vec<u8> = Vec::new();
+    for _ in 0..PLACES {
+        if rest == 0 {
+            break;
+        }
+        let scaled = rest * 10;
+        let digit = scaled / den;
+        rest = scaled - digit * den;
+        if digit == 0 {
+            held_zeros += 1;
+            continue;
+        }
+        if !started {
+            digits.extend_from_slice(&integer);
+            digits.push(b'.');
+            started = true;
+        }
+        for _ in 0..held_zeros {
+            digits.push(b'0');
+        }
+        held_zeros = 0;
+        digits.push(b'0' + digit as u8);
+    }
+    if !started {
+        // No fraction digit was printed, so the integer part stands alone.
+        digits.extend_from_slice(&integer);
+    }
+    let exact = rest == 0;
+    if rest * 2 >= den {
+        round_up(&mut digits);
+    }
+    if !exact {
+        out.extend_from_slice(b"approx. ");
+    }
+    // The sign stands outside the digits that the carry walks, which is where fend keeps it, and a
+    // zero integer part with no fraction digit is written without it.
+    if negative && (started || mag / den != 0) {
+        out.push(b'-');
+    }
+    out.extend_from_slice(&digits);
+    out
+}
+
+/// The value as a fraction: `-7/3`, `1/2`, and a whole number as its digits alone.
+pub fn to_fraction(value: &Num) -> Vec<u8> {
+    let (negative, mag, den) = value.parts();
+    let mut out = Vec::new();
+    if mag == 0 {
+        out.push(b'0');
+        return out;
+    }
+    if negative {
+        out.push(b'-');
+    }
+    push_digits(&mut out, mag);
+    if den != 1 {
+        out.push(b'/');
+        push_digits(&mut out, den);
+    }
+    out
+}
+
+// ------------------------------------------------------------------------------------------------
+// Unit text
+//
+// A quantity is written as its magnitude in the display unit followed by that unit's text. The
+// spelling tables live here rather than in `units.rt` because they are text, not semantics: which
+// byte sequence is a name, and which plural a name takes. `units.rt` decides what a name *is*.
+
+use crate::units::{Dimension, Display, Factor, Name, Quantity, UnitError};
+
+/// Appends `word`.
+fn push_word(out: &mut Vec<u8>, word: &[u8]) {
+    out.extend_from_slice(word);
+}
+
+/// Appends a signed exponent, as `-1` or `2`.
+fn push_exponent(out: &mut Vec<u8>, exponent: i32) {
+    if exponent < 0 {
+        out.push(b'-');
+        push_digits(out, (-exponent) as u128);
+        return;
+    }
+    push_digits(out, exponent as u128);
+}
+
+/// Appends the name of a unit, in the plural form when one is asked for and the name has one.
+///
+/// An abbreviation has no separate plural: `2 km` is `2 km` and `2 mins` is `2 mins`, which is what
+/// the Rust fend prints.
+fn push_name(out: &mut Vec<u8>, name: Name, plural: bool) {
+    match name {
+        Name::M => push_word(out, b"m"),
+        Name::Meter => {
+            if plural {
+                push_word(out, b"meters")
+            } else {
+                push_word(out, b"meter")
+            }
+        }
+        Name::Metre => {
+            if plural {
+                push_word(out, b"metres")
+            } else {
+                push_word(out, b"metre")
+            }
+        }
+        Name::Cm => push_word(out, b"cm"),
+        Name::Centimeter => {
+            if plural {
+                push_word(out, b"centimeters")
+            } else {
+                push_word(out, b"centimeter")
+            }
+        }
+        Name::Centimetre => {
+            if plural {
+                push_word(out, b"centimetres")
+            } else {
+                push_word(out, b"centimetre")
+            }
+        }
+        Name::Km => push_word(out, b"km"),
+        Name::Kilometer => {
+            if plural {
+                push_word(out, b"kilometers")
+            } else {
+                push_word(out, b"kilometer")
+            }
+        }
+        Name::Kilometre => {
+            if plural {
+                push_word(out, b"kilometres")
+            } else {
+                push_word(out, b"kilometre")
+            }
+        }
+        Name::Mm => push_word(out, b"mm"),
+        Name::Millimeter => {
+            if plural {
+                push_word(out, b"millimeters")
+            } else {
+                push_word(out, b"millimeter")
+            }
+        }
+        Name::Millimetre => {
+            if plural {
+                push_word(out, b"millimetres")
+            } else {
+                push_word(out, b"millimetre")
+            }
+        }
+        Name::Inch => {
+            if plural {
+                push_word(out, b"inches")
+            } else {
+                push_word(out, b"inch")
+            }
+        }
+        Name::Ft => push_word(out, b"ft"),
+        Name::Foot => {
+            if plural {
+                push_word(out, b"feet")
+            } else {
+                push_word(out, b"foot")
+            }
+        }
+        Name::G => push_word(out, b"g"),
+        Name::Gram => {
+            if plural {
+                push_word(out, b"grams")
+            } else {
+                push_word(out, b"gram")
+            }
+        }
+        Name::Kg => push_word(out, b"kg"),
+        Name::Kilogram => {
+            if plural {
+                push_word(out, b"kilograms")
+            } else {
+                push_word(out, b"kilogram")
+            }
+        }
+        Name::S => push_word(out, b"s"),
+        Name::Sec => {
+            if plural {
+                push_word(out, b"secs")
+            } else {
+                push_word(out, b"sec")
+            }
+        }
+        Name::Second => {
+            if plural {
+                push_word(out, b"seconds")
+            } else {
+                push_word(out, b"second")
+            }
+        }
+        Name::Min => {
+            if plural {
+                push_word(out, b"mins")
+            } else {
+                push_word(out, b"min")
+            }
+        }
+        Name::Minute => {
+            if plural {
+                push_word(out, b"minutes")
+            } else {
+                push_word(out, b"minute")
+            }
+        }
+        Name::H => push_word(out, b"h"),
+        Name::Hr => {
+            if plural {
+                push_word(out, b"hrs")
+            } else {
+                push_word(out, b"hr")
+            }
+        }
+        Name::Hour => {
+            if plural {
+                push_word(out, b"hours")
+            } else {
+                push_word(out, b"hour")
+            }
+        }
+    }
+}
+
+/// Appends one named factor: `cm`, `cm^2`, `s^-1`.
+///
+/// A factor raised to one takes the plural when the value asks for it; a factor with an exponent is
+/// written with its exponent and never changes spelling, so `2 cm^2` is `2 cm^2`.
+fn push_factor(out: &mut Vec<u8>, name: Name, exponent: i32, plural: bool) {
+    if exponent == 1 {
+        push_name(out, name, plural);
+        return;
+    }
+    push_name(out, name, false);
+    out.push(b'^');
+    push_exponent(out, exponent);
+}
+
+/// Appends one factor with its exponent: `m`, `m^2`, `m^-1`.
+fn push_power(out: &mut Vec<u8>, word: &[u8], exponent: i32) {
+    push_word(out, word);
+    if exponent == 1 {
+        return;
+    }
+    out.push(b'^');
+    push_exponent(out, exponent);
+}
+
+/// Appends the SI base spelling of a dimension: `m`, `m / s`, `m^2`, `kg m / s^2`, `s^-1`.
+///
+/// This is what `Display::Base` shows, and it is derived from the dimension vector itself, so it
+/// covers every dimension the arithmetic can build. A dimension whose factors are all in the
+/// denominator is written with negative exponents and no empty numerator, which is what the Rust fend
+/// prints for `1/s`.
+fn push_base(out: &mut Vec<u8>, dims: Dimension) {
+    push_base_names(out, dims, b"kg", b"m", b"s");
+}
+
+/// [`push_base`] with the words that the three dimensions are written with.
+///
+/// The short spelling is `kg`, `m` and `s`; the long one, which an error message uses for the units
+/// of a dimension, is `kilogram`, `meter` and `second`. The layout is the same in both.
+fn push_base_names(out: &mut Vec<u8>, dims: Dimension, kilogram: &[u8], meter: &[u8], second: &[u8]) {
+    let length = dims.length_of();
+    let mass = dims.mass_of();
+    let time = dims.time_of();
+    let mut top = 0usize;
+    if mass > 0 {
+        push_power(out, kilogram, mass);
+        top += 1;
+    }
+    if length > 0 {
+        if top > 0 {
+            out.push(b' ');
+        }
+        push_power(out, meter, length);
+        top += 1;
+    }
+    if time > 0 {
+        if top > 0 {
+            out.push(b' ');
+        }
+        push_power(out, second, time);
+        top += 1;
+    }
+    let mut bottom = 0usize;
+    if mass < 0 {
+        if top > 0 {
+            push_word(out, b" / ");
+            push_power(out, kilogram, -mass);
+        } else {
+            push_power(out, kilogram, mass);
+        }
+        bottom += 1;
+    }
+    if length < 0 {
+        if top > 0 && bottom == 0 {
+            push_word(out, b" / ");
+        } else if bottom > 0 {
+            out.push(b' ');
+        }
+        if top > 0 {
+            push_power(out, meter, -length);
+        } else {
+            push_power(out, meter, length);
+        }
+        bottom += 1;
+    }
+    if time < 0 {
+        if top > 0 && bottom == 0 {
+            push_word(out, b" / ");
+        } else if bottom > 0 {
+            out.push(b' ');
+        }
+        if top > 0 {
+            push_power(out, second, -time);
+        } else {
+            push_power(out, second, time);
+        }
+        bottom += 1;
+    }
+}
+
+/// Appends a named display: `km / h`, `cm cm`, `cm g mins`, `s^-1 h^-1`.
+///
+/// The factors are printed in the order they were written. A factor whose exponent is zero or
+/// positive is a numerator factor and is written first, joined by spaces; when any of them is there,
+/// the negative ones follow behind ` / ` with the sign of their exponent dropped. A display whose
+/// factors are all negative has no numerator, so its factors keep their own exponents and are joined
+/// by spaces — which is what the Rust fend prints for `1/s` and `1/m * 1/s`.
+///
+/// A factor raised to zero is a numerator factor and is written with its `^0`: `1 m to cm^0*m` is
+/// `1 cm^0 m`, as the oracle prints it.
+///
+/// The plural goes to the last numerator factor, and only when that factor is raised to one: `12
+/// inches`, `1.5 mins` and `cm g mins`, but `60 m / min` and `2 cm^2`.
+fn push_named(out: &mut Vec<u8>, factors: &[Factor], plural: bool) {
+    let mut numerators = 0usize;
+    let mut denominators = 0usize;
+    for factor in factors {
+        if factor.exponent() < 0 {
+            denominators += 1;
+        } else {
+            numerators += 1;
+        }
+    }
+    if numerators == 0 {
+        let mut written = 0usize;
+        for factor in factors {
+            if written > 0 {
+                out.push(b' ');
+            }
+            written += 1;
+            push_factor(out, factor.name(), factor.exponent(), false);
+        }
+        return;
+    }
+    let mut written = 0usize;
+    for factor in factors {
+        if factor.exponent() >= 0 {
+            if written > 0 {
+                out.push(b' ');
+            }
+            written += 1;
+            let last = written == numerators && factor.exponent() == 1;
+            push_factor(out, factor.name(), factor.exponent(), plural && last);
+        }
+    }
+    if denominators > 0 {
+        push_word(out, b" / ");
+        written = 0;
+        for factor in factors {
+            if factor.exponent() < 0 {
+                if written > 0 {
+                    out.push(b' ');
+                }
+                written += 1;
+                push_factor(out, factor.name(), -factor.exponent(), false);
+            }
+        }
+    }
+}
+
+/// The text of a quantity: its magnitude in the display unit, then that unit's name.
+///
+/// The magnitude is [`Quantity::display_value`], which is the canonical SI value over the display
+/// unit's exact scale, printed by [`to_decimal`]. A plain number has no unit text at all, and the
+/// plural is chosen from the value: exactly one is singular and everything else, including zero and
+/// one below zero, is plural, which is what the Rust fend does.
+pub fn quantity_text(value: &Quantity) -> Result<Vec<u8>, UnitError> {
+    quantity_text_with(value, false)
+}
+
+/// [`quantity_text`], with `fraction` choosing the magnitude's exact text.
+///
+/// `fraction` is a `to fraction`, `as fraction` or `in fraction` formatting target. It changes only
+/// the magnitude: [`to_fraction`] writes the exact ratio, and the unit text, its spelling and its
+/// plural are the display's own. So `1/3 m to fraction` is `1/3 m` and `3 to fraction` is `3`, with
+/// no float anywhere in the path.
+pub fn quantity_text_with(value: &Quantity, fraction: bool) -> Result<Vec<u8>, UnitError> {
+    let shown = value.display_value()?;
+    let (negative, mag, den) = shown.parts();
+    let plural = negative || mag != den;
+    let mut out = if fraction { to_fraction(&shown) } else { to_decimal(&shown) };
+    match value.display() {
+        Display::None => {}
+        Display::Base => {
+            let mut base = Vec::new();
+            push_base(&mut base, value.dims());
+            if !base.is_empty() {
+                out.push(b' ');
+                out.extend_from_slice(&base);
+            }
+        }
+        Display::Named(factors) => {
+            out.push(b' ');
+            push_named(&mut out, factors.as_slice(), plural);
+        }
+    }
+    Ok(out)
+}
+
+/// The text of a display alone, as an error message names the unit it could not convert.
+///
+/// `None` is `unitless`, `Base` is the SI spelling of `dims`, and a named display is its factors in
+/// the order they were written. An error asks for the plural form, which is what the oracle does, so
+/// `1 min + 1 m` says `mins` and `1 inch + 1 s` says `inches`.
+pub fn display_text(display: &Display, dims: Dimension, plural: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    match display {
+        Display::None => push_word(&mut out, b"unitless"),
+        Display::Base => push_base(&mut out, dims),
+        Display::Named(factors) => push_named(&mut out, factors.as_slice(), plural),
+    }
+    out
+}
+
+/// The units of a dimension, written with their long names: `meter`, `meter^2 / second`, `unitless`.
+///
+/// This is the second half of the oracle's incompatible-units message, which names the dimension
+/// rather than the display: `1 cm + 1 s` is `units 'second' and 'meter' are incompatible`, and
+/// `1 g + 1 s` is `units 'second' and 'kilogram' are incompatible`.
+pub fn dimension_text(dims: Dimension) -> Vec<u8> {
+    let mut out = Vec::new();
+    if dims.is_scalar() {
+        push_word(&mut out, b"unitless");
+        return out;
+    }
+    push_base_names(&mut out, dims, b"kilogram", b"meter", b"second");
+    out
+}
+
+/// The name of a unit from its source spelling: every alias that this crate admits.
+///
+/// The table is the one in `units.rt`'s documentation, and it is deliberately read here, next to the
+/// spellings that are written: a name whose text is not implemented cannot be admitted. `in` is the
+/// inch symbol, and the parser decides when it is the conversion keyword instead.
+pub fn read_unit_name(text: &[u8]) -> Option<Name> {
+    if equals(text, b"m") {
+        return Some(Name::M);
+    }
+    if equals(text, b"meter") || equals(text, b"meters") {
+        return Some(Name::Meter);
+    }
+    if equals(text, b"metre") || equals(text, b"metres") {
+        return Some(Name::Metre);
+    }
+    if equals(text, b"cm") {
+        return Some(Name::Cm);
+    }
+    if equals(text, b"centimeter") || equals(text, b"centimeters") {
+        return Some(Name::Centimeter);
+    }
+    if equals(text, b"centimetre") || equals(text, b"centimetres") {
+        return Some(Name::Centimetre);
+    }
+    if equals(text, b"km") {
+        return Some(Name::Km);
+    }
+    if equals(text, b"kilometer") || equals(text, b"kilometers") {
+        return Some(Name::Kilometer);
+    }
+    if equals(text, b"kilometre") || equals(text, b"kilometres") {
+        return Some(Name::Kilometre);
+    }
+    if equals(text, b"mm") {
+        return Some(Name::Mm);
+    }
+    if equals(text, b"millimeter") || equals(text, b"millimeters") {
+        return Some(Name::Millimeter);
+    }
+    if equals(text, b"millimetre") || equals(text, b"millimetres") {
+        return Some(Name::Millimetre);
+    }
+    if equals(text, b"in") || equals(text, b"inch") || equals(text, b"inches") {
+        return Some(Name::Inch);
+    }
+    if equals(text, b"ft") {
+        return Some(Name::Ft);
+    }
+    if equals(text, b"foot") || equals(text, b"feet") {
+        return Some(Name::Foot);
+    }
+    if equals(text, b"g") {
+        return Some(Name::G);
+    }
+    if equals(text, b"gram") || equals(text, b"grams") {
+        return Some(Name::Gram);
+    }
+    if equals(text, b"kg") {
+        return Some(Name::Kg);
+    }
+    if equals(text, b"kilogram") || equals(text, b"kilograms") {
+        return Some(Name::Kilogram);
+    }
+    if equals(text, b"s") {
+        return Some(Name::S);
+    }
+    if equals(text, b"sec") || equals(text, b"secs") {
+        return Some(Name::Sec);
+    }
+    if equals(text, b"second") || equals(text, b"seconds") {
+        return Some(Name::Second);
+    }
+    if equals(text, b"min") || equals(text, b"mins") {
+        return Some(Name::Min);
+    }
+    if equals(text, b"minute") || equals(text, b"minutes") {
+        return Some(Name::Minute);
+    }
+    if equals(text, b"h") {
+        return Some(Name::H);
+    }
+    if equals(text, b"hr") || equals(text, b"hrs") {
+        return Some(Name::Hr);
+    }
+    if equals(text, b"hour") || equals(text, b"hours") {
+        return Some(Name::Hour);
+    }
+    None
+}
+
+/// Whether `text` is exactly `word`.
+fn equals(text: &[u8], word: &[u8]) -> bool {
+    if text.len() != word.len() {
+        return false;
+    }
+    let mut index = 0usize;
+    while index < word.len() {
+        if text[index] != word[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}

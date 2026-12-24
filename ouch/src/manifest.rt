@@ -1,0 +1,208 @@
+#![dialect(Rust)]
+
+//! The manifest: the paths one archive holds, in the order that they are made, with the directories
+//! that its headers only imply.
+//!
+//! A tar header names one path, and a path names its parents. An archive need not carry a header
+//! for a parent: `a/b/c.txt` alone implies `a` and `a/b`, which extraction has to make and which a
+//! listing does not show. This module is where that difference is kept, in one place, for both
+//! directions:
+//!
+//! - [`Manifest::nodes`] is every path the archive holds, an implied directory before the path that
+//!   implies it. Extraction makes them in this order, so a parent is always there first, and every
+//!   node is made once, even when a later header names a directory that an earlier path implied.
+//! - [`Manifest::order`] is the explicit ones, in the order that the archive holds their headers.
+//!   Listing and writing both read this one.
+//!
+//! Every node counts against `limits.entries`, implied or not.
+//!
+//! What [`Manifest::add`] refuses:
+//!
+//! - a path that is outside the canonical relative policy of [`crate::tar::check_path`];
+//! - two headers for one path, unless the first was only implied and the second is its directory,
+//!   which is the one case that a real archive produces: `a/b.txt` then `a/`;
+//! - a path that is a file where a directory has to be, or a directory where a file is: `a` as a
+//!   file and then `a/b`, or `a/b` and then `a` as a file.
+
+use crate::errors::{Data, Failure};
+use crate::limits::Limits;
+use crate::tar::{KIND_DIRECTORY, check_path};
+use std::vec::Vec;
+
+/// A tag that no caller gave: a directory that a header only implies.
+pub const NO_TAG: usize = 0xffff_ffff_ffff_ffff;
+
+/// A tag for a directory that a caller states, which is neither a file's number nor [`NO_TAG`].
+///
+/// A directory carries no payload, so nothing reads a directory's tag as a location; it is only
+/// what tells a stated directory apart from one that a path implied. A second header for a stated
+/// directory is a duplicate, and a header for one that a path only implied is the one repeat that
+/// an ordinary archive produces.
+pub const STATED_TAG: usize = 0xffff_ffff_ffff_fffe;
+
+/// One path that the manifest holds.
+pub struct Node {
+    /// The canonical path, with no trailing slash.
+    pub path: Vec<u8>,
+    /// [`KIND_FILE`] or [`KIND_DIRECTORY`].
+    pub kind: u8,
+    /// The caller's number for this entry, or [`NO_TAG`] for an implied directory.
+    pub tag: usize,
+}
+
+/// The paths of one archive, in the order that they are made.
+pub struct Manifest {
+    limits: Limits,
+    nodes: Vec<Node>,
+    order: Vec<usize>,
+}
+
+impl Manifest {
+    /// An empty manifest under `limits`.
+    pub fn new(limits: Limits) -> Manifest {
+        Manifest {
+            limits,
+            nodes: Vec::new(),
+            order: Vec::new(),
+        }
+    }
+
+    /// Every path, an implied directory before the path that implies it.
+    pub fn nodes(&self) -> &[Node] {
+        &self.nodes
+    }
+
+    /// The explicit paths, in the order that their headers come.
+    pub fn order(&self) -> &[usize] {
+        &self.order
+    }
+
+    /// How many paths the manifest holds, implied directories included.
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// The node at `index`.
+    pub fn node(&self, index: usize) -> &Node {
+        &self.nodes[index]
+    }
+
+    /// The index of the node named `path`, if the manifest holds one.
+    fn find(&self, path: &[u8]) -> Option<usize> {
+        let mut index = 0;
+        while index < self.nodes.len() {
+            let known = &self.nodes[index].path;
+            if known.len() == path.len() && same(known, path) {
+                return Some(index);
+            }
+            index += 1;
+        }
+        None
+    }
+
+    /// Appends one path, and the implied directories above it, which it is the first to name.
+    ///
+    /// `tag` is the caller's number for this entry, [`STATED_TAG`] for a directory that the caller
+    /// states, and [`NO_TAG`] for one that a path only implies.
+    pub fn add(&mut self, path: &[u8], kind: u8, tag: usize) -> Result<(), Failure> {
+        check_path(path, kind, &self.limits)?;
+        if let Some(index) = self.find(path) {
+            if self.nodes[index].kind != kind {
+                return Err(Failure::Data(Data::PathConflict));
+            }
+            if kind != KIND_DIRECTORY {
+                return Err(Failure::Data(Data::DuplicatePath));
+            }
+            // A directory that a header states after a path implied it: the one repeat allowed.
+            if self.nodes[index].tag != NO_TAG {
+                return Err(Failure::Data(Data::DuplicatePath));
+            }
+            self.nodes[index].tag = tag;
+            self.order.push(index);
+            return Ok(());
+        }
+        // The implied directories above a new path, each made before the path itself.
+        let mut at = 0;
+        while at < path.len() {
+            if path[at] == b'/' {
+                let parent = &path[..at];
+                match self.find(parent) {
+                    Some(index) => {
+                        if self.nodes[index].kind != KIND_DIRECTORY {
+                            return Err(Failure::Data(Data::PathConflict));
+                        }
+                    }
+                    None => {
+                        self.push(parent, KIND_DIRECTORY, NO_TAG)?;
+                    }
+                }
+            }
+            at += 1;
+        }
+        let index = self.push(path, kind, tag)?;
+        self.order.push(index);
+        Ok(())
+    }
+
+    /// Appends one node, and checks the entry count that it counts against.
+    fn push(&mut self, path: &[u8], kind: u8, tag: usize) -> Result<usize, Failure> {
+        if self.nodes.len() >= self.limits.entries {
+            return Err(Failure::Data(Data::TooManyEntries));
+        }
+        self.nodes.push(Node {
+            path: path.to_vec(),
+            kind,
+            tag,
+        });
+        Ok(self.nodes.len() - 1)
+    }
+}
+
+/// Whether two byte strings hold the same bytes.
+fn same(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut at = 0;
+    while at < left.len() {
+        if left[at] != right[at] {
+            return false;
+        }
+        at += 1;
+    }
+    true
+}
+
+/// The path's last component, which is also its name inside its parent.
+pub fn leaf(path: &[u8]) -> &[u8] {
+    let mut at = path.len();
+    while at > 0 {
+        at -= 1;
+        if path[at] == b'/' {
+            return &path[at + 1..];
+        }
+    }
+    path
+}
+
+/// The path without its last component, or the empty slice when it has one.
+pub fn parent(path: &[u8]) -> &[u8] {
+    let mut at = path.len();
+    while at > 0 {
+        at -= 1;
+        if path[at] == b'/' {
+            return &path[..at];
+        }
+    }
+    &path[..0]
+}
+
+/// Whether `path` is `prefix` or lies below it.
+///
+/// Both are canonical, so a text test is exact: `a/b` lies below `a` but not below `ab`.
+pub fn below(path: &[u8], prefix: &[u8]) -> bool {
+    if path.len() < prefix.len() || !same(&path[..prefix.len()], prefix) {
+        return false;
+    }
+    path.len() == prefix.len() || path[prefix.len()] == b'/'
+}

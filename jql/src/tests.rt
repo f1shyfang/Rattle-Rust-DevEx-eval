@@ -1,0 +1,902 @@
+//! The crate's cases for the reader, the codec, the renderer, the query reader, the selector and
+//! the contract helpers. A test may panic, so a false `assert!` costs no proof: it fails when it
+//! runs.
+//!
+//! The counters here step with `wrapping_add`, which needs no overflow proof, so the loops that
+//! build a long input leave no goal. Every case compares text that the reader or the renderer
+//! produced against text spelled out here, so a change in either one shows up as a failing test.
+
+use crate::bounds;
+use crate::cli::{Feed, Line};
+use crate::json;
+use crate::json::ParseError;
+use crate::json_string;
+use crate::query;
+use crate::render::{Renderer, Style};
+use crate::select;
+
+/// The reason the reader refuses `bytes`, or `accepted` when it does not.
+fn refusal(bytes: &[u8]) -> &'static str {
+    match json::parse(bytes) {
+        Ok(_document) => "accepted",
+        Err(error) => error.reason(),
+    }
+}
+
+/// The reason that a number form carries, named here so a case stays short.
+fn reason(error: ParseError) -> &'static str {
+    error.reason()
+}
+
+/// The reason that a text error carries.
+fn text_reason(error: json_string::TextError) -> &'static str {
+    error.reason()
+}
+
+/// The decoded root text of `bytes`, which has to be a document that is a string.
+fn decoded(bytes: &[u8]) -> String {
+    let document = json::parse(bytes).unwrap();
+    match document.root_text() {
+        Some(text) => String::from(text),
+        None => String::new(),
+    }
+}
+
+/// The text that `bytes` renders to, in the given style.
+fn rendered(bytes: &[u8], style: Style, sort: bool) -> String {
+    let document = json::parse(bytes).unwrap();
+    let root = document.root();
+    let mut renderer = Renderer::standard();
+    renderer.value(&document, root, style, sort).unwrap();
+    renderer.finish()
+}
+
+/// `text` repeated `times`.
+fn repeated(text: &str, times: usize) -> String {
+    let mut out = String::new();
+    let mut index = 0;
+    while index < times {
+        out.push_str(text);
+        index = index.wrapping_add(1);
+    }
+    out
+}
+
+/// `levels` nested empty arrays.
+fn format_nesting(levels: usize) -> String {
+    let mut text = repeated("[", levels);
+    let closing = repeated("]", levels);
+    text.push_str(closing.as_str());
+    text
+}
+
+/// An array that holds `count` zeroes.
+fn array_of_zeroes(count: usize) -> String {
+    let mut text = String::from("[");
+    let mut index = 0;
+    while index < count {
+        if index > 0 {
+            text.push_str(",");
+        }
+        text.push_str("0");
+        index = index.wrapping_add(1);
+    }
+    text.push_str("]");
+    text
+}
+
+#[test]
+fn reads_an_object_with_an_array() {
+    let document = json::parse(b"{\"a\":[1,2],\"b\":true}").unwrap();
+    let root = document.root();
+    assert!(document.kind(root) == "object");
+    assert!(document.members(root).len() == 2);
+    assert!(document.key(root, 0) == "a");
+    assert!(document.key(root, 1) == "b");
+    let array = document.value_at(root, 0);
+    assert!(document.kind(array) == "array");
+    assert!(document.elements(array).len() == 2);
+    let first = document.element(array, 0).unwrap();
+    assert!(document.unsigned_number(first) == Some(1));
+    assert!(document.boolean(document.value_at(root, 1)) == Some(true));
+    assert!(document.len() == 5);
+}
+
+#[test]
+fn reads_a_null_and_a_false() {
+    let document = json::parse(b"[null,false]").unwrap();
+    let root = document.root();
+    assert!(document.kind(document.element(root, 0).unwrap()) == "null");
+    assert!(document.boolean(document.element(root, 1).unwrap()) == Some(false));
+}
+
+#[test]
+fn decodes_every_escape() {
+    assert!(decoded(b"\"\\n\"").as_str() == "\n");
+    assert!(decoded(b"\"\\t\"").as_str() == "\t");
+    assert!(decoded(b"\"\\r\"").as_str() == "\r");
+    assert!(decoded(b"\"\\b\"").as_str() == "\u{8}");
+    assert!(decoded(b"\"\\f\"").as_str() == "\u{c}");
+    assert!(decoded(b"\"\\/\"").as_str() == "/");
+    assert!(decoded(b"\"\\\\\"").as_str() == "\\");
+    assert!(decoded(b"\"\\\"\"").as_str() == "\"");
+    assert!(decoded(b"\"\\u0041\"").as_str() == "A");
+    assert!(decoded(b"\"\\u00e9\"").as_str() == "\u{e9}");
+    assert!(decoded(b"\"plain\"").as_str() == "plain");
+}
+
+#[test]
+fn combines_a_paired_surrogate() {
+    assert!(decoded(b"\"\\ud83d\\ude00\"").as_str() == "\u{1f600}");
+}
+
+#[test]
+fn refuses_an_unpaired_surrogate() {
+    assert!(refusal(b"\"\\ud800\"") == text_reason(json_string::TextError::LoneSurrogate));
+    assert!(refusal(b"\"\\udc00\"") == text_reason(json_string::TextError::LoneSurrogate));
+    assert!(refusal(b"\"\\ud800x\"") == text_reason(json_string::TextError::LoneSurrogate));
+}
+
+#[test]
+fn keeps_decoded_text_unnormalized() {
+    let composed = decoded(b"\"\\u00e9\"");
+    let decomposed = decoded(b"\"e\\u0301\"");
+    assert!(composed.as_str() != decomposed.as_str());
+    assert!(composed.as_str().len() == 2);
+    assert!(decomposed.as_str().len() == 3);
+}
+
+#[test]
+fn refuses_a_raw_control_byte() {
+    assert!(refusal(b"\"a\nb\"") == text_reason(json_string::TextError::ControlByte));
+    assert!(refusal(b"\"a\x00b\"") == text_reason(json_string::TextError::ControlByte));
+}
+
+#[test]
+fn refuses_text_that_is_not_utf8() {
+    assert!(refusal(b"\"\xff\"") == reason(ParseError::InvalidUtf8));
+    assert!(refusal(b"[\xed\xa0\x80]") == reason(ParseError::InvalidUtf8));
+}
+
+#[test]
+fn holds_exact_integers() {
+    let document = json::parse(
+        b"[9223372036854775807,-9223372036854775808,18446744073709551615,0,-1]",
+    )
+    .unwrap();
+    let root = document.root();
+    let top = document.element(root, 0).unwrap();
+    let bottom = document.element(root, 1).unwrap();
+    let largest = document.element(root, 2).unwrap();
+    let zero = document.element(root, 3).unwrap();
+    let minus_one = document.element(root, 4).unwrap();
+    assert!(document.unsigned_number(top) == Some(9223372036854775807));
+    assert!(document.integer(bottom) == Some(i64::MIN));
+    assert!(document.unsigned_number(largest) == Some(18446744073709551615));
+    assert!(document.unsigned_number(zero) == Some(0));
+    assert!(document.integer(minus_one) == Some(-1));
+}
+
+#[test]
+fn refuses_a_number_it_cannot_hold() {
+    assert!(refusal(b"1.5") == reason(ParseError::FloatNumber));
+    assert!(refusal(b"1e3") == reason(ParseError::FloatNumber));
+    assert!(refusal(b"1E+3") == reason(ParseError::FloatNumber));
+    assert!(refusal(b"-0") == reason(ParseError::NegativeZero));
+    assert!(refusal(b"-0.0") == reason(ParseError::FloatNumber));
+    assert!(refusal(b"18446744073709551616") == reason(ParseError::IntegerOutOfRange));
+    assert!(refusal(b"-9223372036854775809") == reason(ParseError::IntegerOutOfRange));
+}
+
+#[test]
+fn validates_only_a_document_the_reader_admits() {
+    // `--validate` asks the same reader, so a number form it cannot hold is invalid here too.
+    assert!(json::parse(b"{\"a\":1}").is_ok());
+    assert!(json::parse(b"{\"a\":1.5}").is_err());
+    assert!(json::parse(b"{\"a\":-0}").is_err());
+    assert!(json::parse(b"{\"a\":1e400}").is_err());
+    assert!(json::parse(b"").is_err());
+    assert!(json::parse(b"{\"a\":1.5,}").is_err());
+}
+
+#[test]
+fn lets_a_grammar_error_win_over_a_number_it_cannot_hold() {
+    assert!(refusal(b"{\"a\":1.5,}") == reason(ParseError::UnexpectedByte));
+    assert!(refusal(b"[1.5 2]") == reason(ParseError::UnexpectedByte));
+    assert!(refusal(b"01") == reason(ParseError::BadNumber));
+    assert!(refusal(b"1.") == reason(ParseError::BadNumber));
+    assert!(refusal(b"1e") == reason(ParseError::BadNumber));
+    assert!(refusal(b"1.5x") == reason(ParseError::TrailingData));
+}
+
+#[test]
+fn collapses_duplicates_to_the_first_position_and_the_last_value() {
+    let document = json::parse(b"{\"a\":1,\"b\":2,\"\\u0061\":3}").unwrap();
+    let root = document.root();
+    assert!(document.members(root).len() == 2);
+    assert!(document.key(root, 0) == "a");
+    assert!(document.key(root, 1) == "b");
+    assert!(document.unsigned_number(document.value_at(root, 0)) == Some(3));
+    assert!(document.unsigned_number(document.value_at(root, 1)) == Some(2));
+    let found = document.member_value(root, "a").map(|id| id.index());
+    assert!(found == Some(document.value_at(root, 0).index()));
+    assert!(document.member_value(root, "missing").is_none());
+}
+
+#[test]
+fn admits_sequences_and_refuses_a_token_that_runs_on() {
+    assert!(json::parse_many(b"{\"a\":1}{\"a\":2}").unwrap().len() == 2);
+    assert!(json::parse_many(b"[1][2]").unwrap().len() == 2);
+    assert!(json::parse_many(b"1\"a\"").unwrap().len() == 2);
+    assert!(json::parse_many(b"\"a\"\"b\"").unwrap().len() == 2);
+    assert!(json::parse_many(b"1 2").unwrap().len() == 2);
+    assert!(json::parse_many(b"1\r2").unwrap().len() == 2);
+    assert!(json::parse_many(b"   ").unwrap().len() == 0);
+    assert!(refusal(b"truefalse") == reason(ParseError::TrailingData));
+    assert!(refusal(b"1true") == reason(ParseError::TrailingData));
+    assert!(refusal(b"1-2") == reason(ParseError::TrailingData));
+    assert!(refusal(b"1null") == reason(ParseError::TrailingData));
+    assert!(refusal(b"01") == reason(ParseError::BadNumber));
+}
+
+#[test]
+fn reports_a_prefix_and_where_it_ends() {
+    let text = "{\"a\":1}{\"a\":2}";
+    let mut budget = json::Budget::new();
+    let (first, end) = json::parse_one(text, 0, &mut budget).unwrap();
+    assert!(end == 7);
+    assert!(first.kind(first.root()) == "object");
+    let (second, after) = json::parse_one(text, end, &mut budget).unwrap();
+    assert!(after == 14);
+    assert!(second.kind(second.root()) == "object");
+    assert!(budget.used() == 4);
+    assert!(json::parse_one(text, after, &mut budget).is_err());
+}
+
+#[test]
+fn bounds_the_nesting() {
+    let admitted = format_nesting(64);
+    assert!(json::parse(admitted.as_bytes()).is_ok());
+    let refused = format_nesting(65);
+    assert!(refusal(refused.as_bytes()) == reason(ParseError::TooDeep));
+}
+
+#[test]
+fn names_the_bounds() {
+    assert!(bounds::admits_node(249999));
+    assert!(!bounds::admits_node(250000));
+    assert!(bounds::admits_depth(64));
+    assert!(!bounds::admits_depth(65));
+    assert!(bounds::MAX_RENDER_BYTES == 33554432);
+}
+
+#[test]
+fn bounds_the_nodes_of_a_document() {
+    // An array of 249999 zeroes holds 250000 nodes, the most that fits.
+    let admitted = array_of_zeroes(249999);
+    assert!(json::parse(admitted.as_bytes()).is_ok());
+    let refused = array_of_zeroes(250000);
+    assert!(refusal(refused.as_bytes()) == reason(ParseError::TooManyNodes));
+}
+
+#[test]
+fn renders_compact_pretty_and_sorted() {
+    let document = b"{\"b\":{\"y\":1,\"x\":2},\"a\":[true,null]}";
+    assert!(
+        rendered(document, Style::Compact, false).as_str()
+            == "{\"b\":{\"y\":1,\"x\":2},\"a\":[true,null]}"
+    );
+    assert!(
+        rendered(document, Style::Pretty, false).as_str()
+            == "{\n  \"b\": {\n    \"y\": 1,\n    \"x\": 2\n  },\n  \"a\": [\n    true,\n    null\n  ]\n}"
+    );
+    assert!(
+        rendered(document, Style::Compact, true).as_str()
+            == "{\"a\":[true,null],\"b\":{\"x\":2,\"y\":1}}"
+    );
+    assert!(rendered(b"{}", Style::Pretty, true).as_str() == "{}");
+    assert!(rendered(b"[]", Style::Pretty, true).as_str() == "[]");
+}
+
+#[test]
+fn renders_text_raw_and_quoted() {
+    let document = json::parse(b"\"x\\n\\u00e9\"").unwrap();
+    let root = document.root();
+    let text = document.root_text().unwrap();
+    let mut raw = Renderer::standard();
+    raw.raw(text).unwrap();
+    assert!(raw.finish().as_str() == "x\n\u{e9}");
+    let mut quoted = Renderer::standard();
+    quoted.value(&document, root, Style::Compact, false).unwrap();
+    assert!(quoted.finish().as_str() == "\"x\\n\u{e9}\"");
+}
+
+#[test]
+fn rounds_a_duplicate_collapsed_document() {
+    assert!(
+        rendered(b"{\"a\":1,\"a\":2,\"b\":[1,2],\"c\":\"\\u00e9\"}", Style::Compact, true)
+            .as_str()
+            == "{\"a\":2,\"b\":[1,2],\"c\":\"\u{e9}\"}"
+    );
+}
+
+#[test]
+fn ends_a_line_inside_the_budget() {
+    let document = json::parse(b"1").unwrap();
+    let root = document.root();
+    let mut renderer = Renderer::standard();
+    renderer.value(&document, root, Style::Compact, false).unwrap();
+    assert!(renderer.finish_line().unwrap().as_str() == "1\n");
+}
+
+#[test]
+fn refuses_output_past_its_budget() {
+    let document = json::parse(b"[1,2]").unwrap();
+    let root = document.root();
+    let mut tight = Renderer::new(4);
+    assert!(tight.value(&document, root, Style::Compact, false).is_err());
+    assert!(tight.left() == 0);
+    let mut roomy = Renderer::new(5);
+    assert!(roomy.value(&document, root, Style::Compact, false).is_ok());
+    assert!(roomy.finish().as_str() == "[1,2]");
+}
+
+#[test]
+fn renders_a_synthetic_array_of_selected_nodes() {
+    let document = json::parse(b"[1,2,3]").unwrap();
+    let root = document.root();
+    let mut ids: Vec<json::NodeId> = Vec::new();
+    ids.push(document.element(root, 2).unwrap());
+    ids.push(document.element(root, 0).unwrap());
+    let mut compact = Renderer::standard();
+    compact.array(&document, &ids, Style::Compact, false).unwrap();
+    assert!(compact.finish().as_str() == "[3,1]");
+    let mut pretty = Renderer::standard();
+    pretty.array(&document, &ids, Style::Pretty, false).unwrap();
+    assert!(pretty.finish().as_str() == "[\n  3,\n  1\n]");
+    let empty: Vec<json::NodeId> = Vec::new();
+    let mut none = Renderer::standard();
+    none.array(&document, &empty, Style::Compact, false).unwrap();
+    assert!(none.finish().as_str() == "[]");
+}
+
+// --- what the selector answers, and what it refuses ---------------------------------------
+
+/// The text of a selection, in the given style.
+fn selected(document_text: &str, query_text: &str, style: Style, sort: bool) -> String {
+    let document = json::parse(document_text.as_bytes()).unwrap();
+    let parsed = query::parse(query_text).unwrap();
+    let selection = select::select(&document, &parsed).unwrap();
+    let mut renderer = Renderer::standard();
+    select::write(&mut renderer, &document, &selection, style, sort).unwrap();
+    renderer.finish()
+}
+
+/// The diagnostic of a selection that stopped.
+fn selection_failure(document_text: &str, query_text: &str) -> String {
+    let document = json::parse(document_text.as_bytes()).unwrap();
+    let parsed = query::parse(query_text).unwrap();
+    match select::select(&document, &parsed) {
+        Ok(_) => String::from("no error"),
+        Err(error) => {
+            String::from_utf8(select::diagnostic(&error, &document, bounds::MAX_RENDER_BYTES))
+                .unwrap()
+        }
+    }
+}
+
+#[test]
+fn an_index_answers_the_item_and_a_list_answers_an_ordered_array() {
+    assert!(selected("[1,2,3]", "[1]", Style::Compact, false).as_str() == "2");
+    assert!(selected("[1,2,3]", "[0,2,0]", Style::Compact, false).as_str() == "[1,3,1]");
+}
+
+#[test]
+fn a_range_is_an_array_in_either_order_and_always_closed() {
+    assert!(selected("[1,2,3]", "[2:0]", Style::Compact, false).as_str() == "[3,2,1]");
+    assert!(selected("[1,2,3]", "[:1]", Style::Compact, false).as_str() == "[1,2]");
+    assert!(selected("[1,2,3]", "[1:]", Style::Compact, false).as_str() == "[2,3]");
+    assert!(selected("[1,2,3]", "[1:1]", Style::Compact, false).as_str() == "[2]");
+    assert!(selected("[1,2,3]", "[:]", Style::Compact, false).as_str() == "[1,2,3]");
+    assert!(selected("[]", "[999999999:0]", Style::Compact, false).as_str() == "[]");
+}
+
+#[test]
+fn a_group_is_an_ordered_array_and_a_step_may_follow_a_synthetic_one() {
+    assert!(
+        selected("{\"a\":2,\"b\":[0,4]}", "\"a\",\"b\"[1,1]", Style::Compact, false).as_str()
+            == "[2,[4,4]]"
+    );
+    assert!(
+        selected("[1,2,3]", "[0,2,0][1:0]", Style::Compact, false).as_str() == "[3,1]"
+    );
+    assert!(selected("{\"a\":[10,20]}", "\"a\"[0,1][1]", Style::Compact, false).as_str() == "20");
+}
+
+#[test]
+fn a_key_looks_up_the_decoded_member_and_refuses_another_type() {
+    assert!(selected("{\"a\":1,\"b\":2}", "\"b\"", Style::Compact, false).as_str() == "2");
+    assert!(
+        selected("{\"a\":1}", "\"\\u0061\"", Style::Compact, false).as_str() == "1"
+    );
+    assert!(
+        selection_failure("3", "\"a\"")
+            == "Value 3 is not a JSON object (number)"
+    );
+    assert!(
+        selection_failure("{\"x\":1}", "\"a\"")
+            == "Key \"a\" doesn't exist in parent {\"x\":1}"
+    );
+}
+
+#[test]
+fn the_typed_diagnostics_are_the_oracles_own() {
+    assert!(
+        selection_failure("[0,1]", "[4]") == "Index 4 in parent [0,1] is out of bounds"
+    );
+    assert!(selection_failure("3", "[0]") == "Index 0 in parent 3 is out of bounds");
+    assert!(selection_failure("3", "[:]") == "Value 3 is not a JSON array (number)");
+    assert!(
+        selection_failure("[0,1]", "[4:]") == "Range [4:1] in parent [0,1] is out of bounds"
+    );
+    assert!(
+        selection_failure("[0,1]", "[:4]") == "Range [0:4] in parent [0,1] is out of bounds"
+    );
+    assert!(
+        selection_failure("[0]", "[1,4,5]") == "Index 1 in parent [0] is out of bounds"
+    );
+}
+
+#[test]
+fn a_missing_key_names_a_shortened_parent_at_a_character_boundary() {
+    assert!(
+        selection_failure("{\"b\":{\"a\":1},\"s\":\"x\"}", "\"foo\"")
+            == "Key \"foo\" doesn't exist in parent {\"b\":{\" ... s\":\"x\"}"
+    );
+    // The upstream shortening cuts at seven bytes; a cut inside a character moves inward rather
+    // than panicking.
+    assert!(
+        selection_failure("{\"\u{e9}\u{e9}\u{e9}\u{e9}\":1,\"x\":2}", "\"foo\"")
+            == "Key \"foo\" doesn't exist in parent {\"\u{e9}\u{e9} ... ,\"x\":2}"
+    );
+}
+
+// --- the query's caps and grammar ---------------------------------------------------------
+
+#[test]
+fn admits_one_thousand_and_twenty_four_steps_and_refuses_one_more() {
+    let mut admitted = String::new();
+    let mut index = 0;
+    while index < 1024 {
+        if index > 0 {
+            admitted.push(',');
+        }
+        admitted.push_str("\"a\"");
+        index += 1;
+    }
+    let parsed = query::parse(admitted.as_str()).unwrap();
+    assert!(parsed.paths.len() == 1024);
+    let mut refused = String::new();
+    refused.push_str(admitted.as_str());
+    refused.push_str(",\"a\"");
+    assert!(match query::parse(refused.as_str()) {
+        Err(query::QueryError::TooManySteps) => true,
+        _ => false,
+    });
+}
+
+#[test]
+fn counts_two_units_for_a_range_and_one_for_each_index() {
+    // 1 + 2 + 2 + 1024 would be past the budget; the list alone is exactly at it.
+    let mut text = String::from("[0");
+    let mut index = 1;
+    while index < 1024 {
+        text.push(',');
+        text.push('0');
+        index += 1;
+    }
+    text.push(']');
+    assert!(query::parse(text.as_str()).is_ok());
+    text.push_str(",\"a\"");
+    assert!(query::parse(text.as_str()).is_err());
+}
+
+#[test]
+fn reads_an_index_with_leading_zeroes_and_refuses_a_fraction() {
+    assert!(query::parse("[01]").is_ok());
+    assert!(query::parse("[0.5]").is_err());
+    assert!(query::parse("[\"a\"]").is_err());
+}
+
+#[test]
+fn refuses_a_selector_with_no_index_or_a_dangling_one() {
+    assert!(query::parse("[]").is_err());
+    assert!(query::parse("[1,]").is_err());
+    assert!(query::parse("[,1]").is_err());
+    assert!(query::parse("[1:2:3]").is_err());
+    assert!(query::parse("[1").is_err());
+    assert!(query::parse("\"a").is_err());
+}
+
+// --- number forms, malformed tokens and their order --------------------------------------
+
+#[test]
+fn refuses_every_number_form_outside_the_admitted_integers() {
+    assert!(refusal(b"-0") == reason(ParseError::NegativeZero));
+    assert!(refusal(b"-0.0") == reason(ParseError::FloatNumber));
+    assert!(refusal(b"0.0") == reason(ParseError::FloatNumber));
+    assert!(refusal(b"1e3") == reason(ParseError::FloatNumber));
+    assert!(refusal(b"1E+3") == reason(ParseError::FloatNumber));
+    assert!(refusal(b"1e-400") == reason(ParseError::FloatNumber));
+    assert!(refusal(b"18446744073709551616") == reason(ParseError::IntegerOutOfRange));
+    assert!(refusal(b"-9223372036854775809") == reason(ParseError::IntegerOutOfRange));
+}
+
+#[test]
+fn refuses_malformed_numbers_as_grammar_not_as_unsupported_forms() {
+    assert!(refusal(b"1.") == reason(ParseError::BadNumber));
+    assert!(refusal(b".5") == reason(ParseError::UnexpectedByte));
+    assert!(refusal(b"+1") == reason(ParseError::UnexpectedByte));
+    assert!(refusal(b"01") == reason(ParseError::BadNumber));
+    assert!(refusal(b"-01") == reason(ParseError::BadNumber));
+    assert!(refusal(b"1e") == reason(ParseError::BadNumber));
+    assert!(refusal(b"1e3x") == reason(ParseError::TrailingData));
+    assert!(refusal(b"1e3x") != reason(ParseError::FloatNumber));
+    assert!(refusal(b"{\"a\":1.5,}") == reason(ParseError::UnexpectedByte));
+    assert!(refusal(b"[1.5 2]") == reason(ParseError::UnexpectedByte));
+}
+
+#[test]
+fn reports_the_first_unsupported_form_only_after_the_whole_document() {
+    assert!(refusal(b"[1e3,1.5]") == reason(ParseError::FloatNumber));
+    assert!(refusal(b"[-0,1e3]") == reason(ParseError::NegativeZero));
+    assert!(refusal(b"[18446744073709551616,-0]") == reason(ParseError::IntegerOutOfRange));
+}
+
+// --- node totals, once per whole input ----------------------------------------------------
+
+#[test]
+fn spends_the_node_budget_across_every_document_of_one_input() {
+    // Two arrays of 125 000 zeroes are 125 001 nodes each, 250 002 in all: past the input's cap.
+    let text = text_of_two_arrays(125000, 125000);
+    assert!(match json::parse_many(text.as_bytes()) {
+        Err(error) => error.reason() == reason(ParseError::TooManyNodes),
+        Ok(_) => false,
+    });
+    // The same two documents are admitted by two budgets, as two streamed lines are.
+    let smaller = text_of_two_arrays(6000, 6000);
+    assert!(json::parse_many(smaller.as_bytes()).unwrap().len() == 2);
+}
+
+/// Two arrays of zeroes, `left` and `right` long, beside each other.
+fn text_of_two_arrays(left: usize, right: usize) -> String {
+    let mut text = array_of_zeroes(left);
+    text.push_str(array_of_zeroes(right).as_str());
+    text
+}
+
+#[test]
+fn a_fresh_budget_admits_the_same_documents_again() {
+    let text = text_of_two_arrays(6000, 6000);
+    let mut first = json::Budget::new();
+    let (_, end) = json::parse_one(text.as_str(), 0, &mut first).unwrap();
+    assert!(json::parse_one(text.as_str(), end, &mut first).is_ok());
+    assert!(first.used() == 12002);
+    let mut second = json::Budget::new();
+    assert!(json::parse_one(text.as_str(), 0, &mut second).is_ok());
+    assert!(second.used() < first.used());
+}
+
+// --- the codec and the round trip ---------------------------------------------------------
+
+#[test]
+fn decodes_and_escapes_every_short_form() {
+    let text = json_string::decode("\"\\\"\\\\\\/\\b\\f\\n\\r\\t\"", 0).unwrap().0;
+    let mut out = String::new();
+    json_string::push_escaped(text.as_str(), &mut out);
+    assert!(out.as_str() == "\\\"\\\\/\\b\\f\\n\\r\\t");
+    assert!(json_string::escaped_len(text.as_str()) == out.len());
+}
+
+#[test]
+fn escapes_del_and_line_separator_raw_and_other_controls_as_u00xx() {
+    let text = json_string::decode("\"\\u007f\\u2028\\u0000\\u0001\\u001f\"", 0)
+        .unwrap()
+        .0;
+    let mut out = String::new();
+    json_string::push_escaped(text.as_str(), &mut out);
+    assert!(out.as_str() == "\u{7f}\u{2028}\\u0000\\u0001\\u001f");
+    assert!(json_string::escaped_len(text.as_str()) == out.len());
+}
+
+#[test]
+fn escapes_an_astral_character_as_it_stands() {
+    let text = json_string::decode("\"\\ud83d\\ude00\"", 0).unwrap().0;
+    let mut out = String::new();
+    json_string::push_escaped(text.as_str(), &mut out);
+    assert!(out.as_str() == "\u{1f600}");
+    assert!(json_string::escaped_len(text.as_str()) == 4);
+}
+
+#[test]
+fn refuses_a_short_unicode_escape_and_an_unknown_escape() {
+    assert!(refusal(b"\"\\u12\"") == text_reason(json_string::TextError::ShortUnicode));
+    assert!(refusal(b"\"\\u12g4\"") == text_reason(json_string::TextError::ShortUnicode));
+    assert!(refusal(b"\"\\q\"") == text_reason(json_string::TextError::UnknownEscape));
+    assert!(refusal(b"\"abc") == text_reason(json_string::TextError::Unterminated));
+}
+
+#[test]
+fn rounds_ordered_duplicate_collapsed_values_with_exact_integers_and_text() {
+    // The first position of each key, the last value, decoded text unchanged, integers exact.
+    let text = b"{\"z\":18446744073709551615,\"a\":-9223372036854775808,\"m\":\"e\\u0301\",\"z\":0,\"\\u0061\":\"\\u0000\"}";
+    let round = rendered(text, Style::Compact, false);
+    assert!(
+        round.as_str()
+            == "{\"z\":0,\"a\":\"\\u0000\",\"m\":\"e\u{301}\"}"
+    );
+    let again = rendered(round.as_str().as_bytes(), Style::Compact, false);
+    assert!(again.as_str() == round.as_str());
+}
+
+#[test]
+fn sorts_every_object_of_the_round_trip_by_decoded_key() {
+    assert!(
+        rendered(b"{\"b\":1,\"a\":{\"y\":2,\"x\":3}}", Style::Compact, true).as_str()
+            == "{\"a\":{\"x\":3,\"y\":2},\"b\":1}"
+    );
+}
+
+// --- the shared contract helpers ----------------------------------------------------------
+
+#[test]
+fn the_cursor_moves_one_byte_and_stays_inside() {
+    assert!(bounds::next_of(0, 3) == Some(1));
+    assert!(bounds::next_of(2, 3) == Some(3));
+    assert!(bounds::next_of(3, 3).is_none());
+}
+
+#[test]
+fn the_budgets_state_their_arithmetic() {
+    assert!(bounds::steps_fit(1020, 4));
+    assert!(!bounds::steps_fit(1020, 5));
+    assert!(bounds::spent(1020, 4) == 1024);
+    assert!(bounds::selection_fits(100, 100));
+    assert!(bounds::selected(100, 100) == 200);
+    assert!(bounds::fits(10, 5, 15));
+    assert!(!bounds::fits(10, 6, 15));
+    assert!(bounds::within(2, 3));
+    assert!(!bounds::within(3, 3));
+    assert!(bounds::positive(1, 2));
+    assert!(bounds::kept_nodes(0) == 1);
+}
+
+#[test]
+fn the_span_helpers_order_and_count_inside_the_sequence() {
+    assert!(bounds::span_low(4, 2) == 2);
+    assert!(bounds::span_high(4, 2) == 4);
+    assert!(bounds::span_size(2, 4) == 3);
+    assert!(bounds::span_down(2, 5, 0) == 5);
+    assert!(bounds::span_down(2, 5, 3) == 2);
+    assert!(bounds::span_up(2, 5, 0) == 2);
+    assert!(bounds::span_up(2, 5, 3) == 5);
+}
+
+#[test]
+fn the_following_byte_set_is_exactly_whitespace_and_punctuation() {
+    for byte in 0..=255u8 {
+        let follows = byte == b' ' || byte == b'\n' || byte == b'\t' || byte == b'\r'
+            || byte == b'"' || byte == b'[' || byte == b']' || byte == b'{' || byte == b'}'
+            || byte == b',' || byte == b':';
+        assert!(bounds::follows_scalar(byte) == follows);
+    }
+}
+
+#[test]
+fn the_joined_code_point_is_the_surrogate_formula() {
+    assert!(bounds::joined(0xD800, 0xDC00) == Some(0x10000));
+    assert!(bounds::joined(0xD83D, 0xDE00) == Some(0x1F600));
+    assert!(bounds::joined(0xDBFF, 0xDFFF) == Some(0x10FFFF));
+    assert!(bounds::joined(0xD7FF, 0xDC00).is_none());
+    assert!(bounds::joined(0xD800, 0xDBFF).is_none());
+}
+
+// --- the streamed line's framing ------------------------------------------------------------
+
+/// What [`Line::feed`] answered: the byte is payload.
+const KEPT: u8 = 0;
+
+/// What [`Line::feed`] answered: the line ended here.
+const ENDED: u8 = 1;
+
+/// What [`Line::feed`] answered: the payload would pass the cap.
+const TOO_LONG: u8 = 2;
+
+/// Feeds one byte, answering [`KEPT`], [`ENDED`] or [`TOO_LONG`].
+fn fed(line: &mut Line, byte: u8) -> u8 {
+    match line.feed(byte) {
+        Feed::Kept => KEPT,
+        Feed::Ended => ENDED,
+        Feed::TooLong => TOO_LONG,
+    }
+}
+
+/// Ends the input, answering [`KEPT`], [`ENDED`] or [`TOO_LONG`].
+fn ended_at_eof(line: &mut Line) -> u8 {
+    match line.eof() {
+        Feed::Kept => KEPT,
+        Feed::Ended => ENDED,
+        Feed::TooLong => TOO_LONG,
+    }
+}
+
+/// The payload of a line under construction, as text: every case here is ASCII.
+fn payload_text(line: &Line) -> String {
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes.extend_from_slice(line.payload());
+    String::from_utf8(bytes).unwrap()
+}
+
+#[test]
+fn a_line_ends_at_an_lf_and_the_cr_before_it_is_not_payload() {
+    let mut line = Line::with_limit(8);
+    assert!(fed(&mut line, b'a') == KEPT);
+    assert!(fed(&mut line, b'\r') == KEPT);
+    // The CR waits for the byte after it, so it is not payload yet.
+    assert!(payload_text(&line).as_str() == "a");
+    assert!(fed(&mut line, b'\n') == ENDED);
+    assert!(payload_text(&line).as_str() == "a");
+    line.clear();
+    assert!(payload_text(&line).as_str() == "");
+    assert!(fed(&mut line, b'b') == KEPT);
+}
+
+#[test]
+fn a_cr_that_no_lf_follows_is_payload() {
+    let mut line = Line::with_limit(8);
+    fed(&mut line, b'a');
+    fed(&mut line, b'\r');
+    assert!(fed(&mut line, b'b') == KEPT);
+    assert!(payload_text(&line).as_str() == "a\rb");
+    assert!(fed(&mut line, b'\n') == ENDED);
+    assert!(payload_text(&line).as_str() == "a\rb");
+    // Two CRs: the first is payload and the second waits for the LF.
+    let mut pair = Line::with_limit(8);
+    assert!(fed(&mut pair, b'\r') == KEPT);
+    assert!(fed(&mut pair, b'\r') == KEPT);
+    assert!(fed(&mut pair, b'\n') == ENDED);
+    assert!(payload_text(&pair).as_str() == "\r");
+}
+
+#[test]
+fn a_cr_at_the_end_of_the_input_is_payload_and_nothing_more_is_a_line() {
+    let mut line = Line::with_limit(8);
+    fed(&mut line, b'a');
+    fed(&mut line, b'\r');
+    assert!(ended_at_eof(&mut line) == ENDED);
+    assert!(payload_text(&line).as_str() == "a\r");
+    // An input that ends right after a line's LF has no line after it.
+    let mut after = Line::with_limit(8);
+    assert!(fed(&mut after, b'a') == KEPT);
+    assert!(fed(&mut after, b'\n') == ENDED);
+    after.clear();
+    assert!(ended_at_eof(&mut after) == KEPT);
+    // An empty input has no line at all.
+    let mut empty = Line::with_limit(8);
+    assert!(ended_at_eof(&mut empty) == KEPT);
+    assert!(payload_text(&empty).as_str() == "");
+}
+
+#[test]
+fn a_blank_line_is_a_line_with_either_ending() {
+    let mut lf = Line::with_limit(8);
+    assert!(fed(&mut lf, b'\n') == ENDED);
+    assert!(payload_text(&lf).as_str() == "");
+    let mut crlf = Line::with_limit(8);
+    assert!(fed(&mut crlf, b'\r') == KEPT);
+    assert!(fed(&mut crlf, b'\n') == ENDED);
+    assert!(payload_text(&crlf).as_str() == "");
+}
+
+#[test]
+fn the_cap_counts_payload_and_the_delimiter_only_ends_the_line() {
+    // Eight payload bytes are the cap with an LF...
+    let mut lf = Line::with_limit(8);
+    let mut index = 0;
+    while index < 8 {
+        assert!(fed(&mut lf, b'x') == KEPT);
+        index += 1;
+    }
+    assert!(fed(&mut lf, b'\n') == ENDED);
+    assert!(payload_text(&lf).as_str() == "xxxxxxxx");
+    // ...and with a CRLF, whose CR is the delimiter rather than part of the payload.
+    let mut crlf = Line::with_limit(8);
+    index = 0;
+    while index < 8 {
+        assert!(fed(&mut crlf, b'x') == KEPT);
+        index += 1;
+    }
+    assert!(fed(&mut crlf, b'\r') == KEPT);
+    assert!(fed(&mut crlf, b'\n') == ENDED);
+    assert!(payload_text(&crlf).as_str() == "xxxxxxxx");
+    // One more payload byte is past the cap.
+    let mut over = Line::with_limit(8);
+    index = 0;
+    while index < 8 {
+        assert!(fed(&mut over, b'x') == KEPT);
+        index += 1;
+    }
+    assert!(fed(&mut over, b'y') == TOO_LONG);
+}
+
+#[test]
+fn a_cr_the_lf_does_not_follow_is_charged_to_the_cap() {
+    // Six bytes and the CR that the next byte turns into payload, and that byte, are the cap.
+    let mut at = Line::with_limit(8);
+    let mut index = 0;
+    while index < 6 {
+        fed(&mut at, b'x');
+        index += 1;
+    }
+    assert!(fed(&mut at, b'\r') == KEPT);
+    assert!(fed(&mut at, b'y') == KEPT);
+    assert!(payload_text(&at).as_str() == "xxxxxx\ry");
+    // Eight bytes and such a CR is one past it.
+    let mut over = Line::with_limit(8);
+    index = 0;
+    while index < 8 {
+        fed(&mut over, b'x');
+        index += 1;
+    }
+    assert!(fed(&mut over, b'\r') == KEPT);
+    assert!(fed(&mut over, b'y') == TOO_LONG);
+    // A CR at the end of the input is charged the same way.
+    let mut at_eof = Line::with_limit(8);
+    index = 0;
+    while index < 7 {
+        fed(&mut at_eof, b'x');
+        index += 1;
+    }
+    assert!(fed(&mut at_eof, b'\r') == KEPT);
+    assert!(ended_at_eof(&mut at_eof) == ENDED);
+    assert!(payload_text(&at_eof).as_str() == "xxxxxxx\r");
+    let mut over_eof = Line::with_limit(8);
+    index = 0;
+    while index < 8 {
+        fed(&mut over_eof, b'x');
+        index += 1;
+    }
+    assert!(fed(&mut over_eof, b'\r') == KEPT);
+    assert!(ended_at_eof(&mut over_eof) == TOO_LONG);
+}
+
+#[test]
+fn a_cr_that_ends_a_read_waits_for_the_next_one() {
+    // A read may end between a CR and its LF, so the line state, not the chunk, decides.
+    let first: &[u8] = b"a\r";
+    let second: &[u8] = b"\nb";
+    let mut line = Line::with_limit(8);
+    let mut at = 0;
+    while at < first.len() {
+        assert!(fed(&mut line, first[at]) == KEPT);
+        at += 1;
+    }
+    at = 0;
+    let mut ended: usize = 0;
+    while at < second.len() {
+        if fed(&mut line, second[at]) == ENDED {
+            assert!(payload_text(&line).as_str() == "a");
+            line.clear();
+            ended = ended.wrapping_add(1);
+        }
+        at += 1;
+    }
+    assert!(ended == 1);
+    assert!(payload_text(&line).as_str() == "b");
+}
+
+#[test]
+fn the_streamed_line_uses_the_input_cap() {
+    let line = Line::new();
+    assert!(line.limit() == 16 * 1024 * 1024);
+}

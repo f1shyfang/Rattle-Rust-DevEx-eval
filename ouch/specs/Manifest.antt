@@ -1,0 +1,96 @@
+-- What `src/manifest.rt` states of an ordered manifest: one entry per header, in the order the
+-- headers come, each with the canonical path it names, whether it is a file or a directory, and --
+-- for a file -- the payload bytes that follow its header.
+--
+-- The model is the ordered list and the round trip through it. Which paths the policy admits --
+-- canonical relative byte paths, one header per path, the entry and component limits, an implied
+-- directory before the path that implies it -- is the admission check's own rule. What a theorem
+-- can say about an ordered manifest is that serializing it and decoding it back returns exactly
+-- those entries, in that order, with exactly those bytes, which is the round trip proof.
+--
+-- `encode` and `decode` model the ordered entry sequence held in an archive.
+-- Both remain separate abstractions from the byte encoding and parsing performed in `src/tar.rt`.
+-- `specs/Tar.antt` describes the cursor arithmetic used by the concrete writer and reader.
+
+from Prim.Native.Nat use zero, suc, ℕ
+from Rattle.ouch.specs.Tar use canonical_path
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use ◌≡◌
+
+-- The bytes of a path or of a payload.
+abbrev pub Bytes : Type 0
+Bytes = List ℕ
+
+-- One entry as the manifest holds it: the canonical path, the kind, and the payload's own bytes. A
+-- directory states no payload, and a file's payload is exactly the bytes between its header and the
+-- zeros that pad it.
+pub record Entry : Type 0 where
+  path : Bytes
+  kind : ℕ
+  payload : Bytes
+
+-- The two kinds, which are `src/manifest.rt`'s `KIND_FILE` and `KIND_DIRECTORY`.
+abbrev pub kind_file : ℕ
+kind_file = zero
+
+abbrev pub kind_directory : ℕ
+kind_directory = suc zero
+
+-- One entry as the writer's abstraction of a header holds it: the name the header spells, the kind
+-- its type flag states, and the payload that follows it. The fields are the same three in another
+-- shape, so the round trip below is not the identity of one type.
+pub record Record : Type 0 where
+  name : Bytes
+  typeflag : ℕ
+  bytes : Bytes
+
+-- The record that an entry serializes to.
+abbrev pub encode_entry : Entry → Record
+encode_entry entry = record { name = entry.path; typeflag = entry.kind; bytes = entry.payload }
+
+-- The entry that a record decodes to.
+abbrev pub decode_entry : Record → Entry
+decode_entry written =
+    record { path = written.name; kind = written.typeflag; payload = written.bytes }
+
+-- A manifest's entries, serialized in the order they are held.
+abbrev pub encode : List Entry → List Record
+encode [] = []
+encode (entry ∷ rest) = encode_entry entry ∷ encode rest
+
+-- The entries a serialized manifest decodes to, in the order they are read.
+abbrev pub decode : List Record → List Entry
+decode [] = []
+decode (written ∷ rest) = decode_entry written ∷ decode rest
+
+-- Two entries hold the same path, the same kind and the same payload bytes.
+abbrev pub SameEntry : (left right : Entry) → Type 0
+SameEntry left right =
+    ((left.path ≡ right.path) × (left.kind ≡ right.kind)) × (left.payload ≡ right.payload)
+
+-- Two manifests hold the same entries in the same order. A shape that only one side has is not a
+-- list of equal entries, so it is stated as false, `suc zero ≡ zero`.
+abbrev pub SameList : (left right : List Entry) → Type 0
+SameList [] [] = (zero ≡ zero)
+SameList [] (entry ∷ rest) = (suc zero ≡ zero)
+SameList (entry ∷ rest) [] = (suc zero ≡ zero)
+SameList (entry ∷ rest) (other ∷ rest') = SameEntry entry other × SameList rest rest'
+
+-- An admitted manifest: every path is canonical, and no two entries name the same path. This is the
+-- shape of the admission rule, not its checking code: the limits, the implied directory and the
+-- file-or-directory conflict are `Manifest::add`'s.
+abbrev pub absent : (path : Bytes) (entries : List Entry) → Type 0
+absent path [] = (zero ≡ zero)
+absent path (entry ∷ rest) = (path ≢ entry.path) × absent path rest
+
+abbrev pub distinct_paths : (entries : List Entry) → Type 0
+distinct_paths [] = (zero ≡ zero)
+distinct_paths (entry ∷ rest) = absent entry.path rest × distinct_paths rest
+
+abbrev pub all_canonical : (entries : List Entry) → Type 0
+all_canonical [] = (zero ≡ zero)
+all_canonical (entry ∷ rest) = canonical_path entry.path × all_canonical rest
+
+abbrev pub Admitted : (entries : List Entry) → Type 0
+Admitted entries = all_canonical entries × distinct_paths entries

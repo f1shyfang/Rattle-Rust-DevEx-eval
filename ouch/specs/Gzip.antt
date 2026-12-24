@@ -1,0 +1,89 @@
+-- What `src/gzip.rt` states of a member's framing.
+--
+-- A gzip member is one header, one deflate stream and one trailer. The stream's own bound is the
+-- deflate format's, which `Claims.deflate_bound` is: a stored block costs five bytes for every
+-- 65535 bytes it carries, and one final block, and no encoding costs more. The framing around it is
+-- fixed -- ten header bytes and eight trailer bytes -- so the room a member needs for `n` payload
+-- bytes is that bound plus eighteen.
+--
+-- `src/gzip.rt`'s `frame_bound` states exactly this, so a caller's allocation is checked against the
+-- format's own bound rather than against a guessed constant. `proofs/Gzip.antt` proves that the
+-- deflate stream's own bound sits inside it, that a member whose stream took `s` bytes is the header,
+-- the stream and the trailer, that a header's CRC16 fits the two bytes its field has, and that the
+-- CRC32 of no bytes is zero.
+--
+-- The CRC32 is modeled in three parts: the reflected polynomial's single step, the eight steps
+-- that make one table entry, and the fold over a payload with the final complement. The
+-- implementation uses that same reflected polynomial, and no contract joins the two. The
+-- executable loop that looks table entries up is a separate function. The deflate stream's
+-- contents lie outside the model, and that contract belongs to the zlib crate.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌/◌, ◌+◌, bit_and, bit_xor
+from Rattle.common.specs.Claims use deflate_bound
+from native.Bool use eqb
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+
+-- The bytes of a member's fixed header.
+abbrev pub header_bytes : ℕ
+header_bytes = 10
+
+-- The bytes of a member's trailer: a CRC32 and an ISIZE.
+abbrev pub trailer_bytes : ℕ
+trailer_bytes = 8
+
+-- The bytes that the framing around a deflate stream costs, whichever stream it is.
+abbrev pub framing : ℕ
+framing = header_bytes + trailer_bytes
+
+-- The room that one member needs for `n` payload bytes: the deflate stream's bound and the framing.
+abbrev pub frame_bound : ℕ → ℕ
+frame_bound n = deflate_bound n + framing
+
+-- The length of a member whose deflate stream took `stream_bytes` bytes for a payload of `payload`
+-- bytes: the header, then the stream, then the trailer.
+abbrev pub member_length : (stream_bytes payload : ℕ) → ℕ
+member_length stream_bytes payload = header_bytes + stream_bytes + trailer_bytes
+
+-- The sixteen bits that a header's `FHCRC` field records: the low half of a CRC32, which is why the
+-- field is two bytes and why the optional-field budget counts those two bytes.
+abbrev pub header_crc : ℕ → ℕ
+header_crc crc = crc % 65536
+
+-- The reflected polynomial of CRC-32/ISO-HDLC, `0xedb8_8320`, and the value the running sum starts
+-- from, `0xffff_ffff`.
+abbrev pub crc_polynomial : ℕ
+crc_polynomial = 3988292384
+
+abbrev pub crc_start : ℕ
+crc_start = 4294967295
+
+-- What the conditional XOR folds in: the polynomial when the word's low bit is one, and zero when
+-- it is zero. The high half of the reflected word is never in question, so the step only ever tests
+-- that one bit.
+abbrev pub crc_low : ℕ → ℕ
+crc_low value = cond (eqb (bit_and value 1) 1) crc_polynomial zero
+
+-- One step of the reflected table: the word shifts down one bit (division by two, because the
+-- polynomial is reflected so the shift that matters is towards the low end), and the polynomial is
+-- XORed in when the bit that fell off was set. `src/crc32.rt`'s `bit_step` is this function, once per
+-- bit of a table entry.
+abbrev pub crc_step : ℕ → ℕ
+crc_step value = bit_xor (crc_low value) (value / 2)
+
+-- One table entry: the eight steps that one byte value takes, which is the whole width of the byte.
+-- `src/crc32.rt` builds the same 256 entries once per call, one `bit_step` per bit.
+abbrev pub crc_entry : (steps value : ℕ) → ℕ
+crc_entry zero value = value
+crc_entry (suc k) value = crc_entry k (crc_step value)
+
+-- The running sum over the bytes, which is the loop `src/crc32.rt` keeps: a byte is folded into the
+-- low eight bits, that byte's table entry is looked up, and the word is shifted by eight.
+abbrev pub crc_sum : List ℕ → ℕ → ℕ
+crc_sum [] sum = sum
+crc_sum (byte ∷ rest) sum =
+    crc_sum rest (bit_xor (crc_entry 8 ((bit_xor sum byte) % 256)) (sum / 256))
+
+-- The CRC-32/ISO-HDLC of `bytes`: the started sum, complemented at the end.
+abbrev pub crc32 : List ℕ → ℕ
+crc32 bytes = bit_xor (crc_sum bytes crc_start) crc_start

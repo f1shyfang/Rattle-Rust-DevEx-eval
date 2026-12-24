@@ -1,0 +1,64 @@
+#![dialect(Rust)]
+
+//! The bounds that every other module reads, and the one place they are written down.
+//!
+//! The numbers are the standard ones; [`Limits::tiny`] is the same shape with small numbers, so
+//! that a test can reach a bound with a fixture of a few hundred bytes instead of a few megabytes.
+//! Nothing here allocates: a limit is read before the allocation it bounds.
+
+/// The most that [`crate::paths::read_file`] reads of a raw input archive: 32 MiB.
+pub const MAX_RAW_BYTES: usize = 32 * 1024 * 1024;
+
+/// The most that an archive holds once decoded, and the most that a writer may generate: 64 MiB.
+pub const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
+
+/// The most that one entry's payload holds: 32 MiB.
+pub const MAX_ENTRY_BYTES: usize = 32 * 1024 * 1024;
+
+/// The most entries that one archive holds, counting the directories that its headers only imply.
+pub const MAX_ENTRIES: usize = 4096;
+
+/// The most components that one path holds.
+pub const MAX_COMPONENTS: usize = 32;
+
+/// The most bytes that one component of a path holds.
+pub const MAX_COMPONENT_BYTES: usize = 255;
+
+/// The five bounds, so that a test can inject its own.
+#[derive(Clone, Copy)]
+pub struct Limits {
+    /// The raw bytes of an input archive, before any decoding.
+    pub raw: usize,
+    /// The bytes of a decoded or generated archive.
+    pub archive: usize,
+    /// The payload bytes of one entry.
+    pub entry: usize,
+    /// The entries of one archive, counting implied directories.
+    pub entries: usize,
+    /// The components of one path.
+    pub components: usize,
+}
+
+impl Limits {
+    /// The standard bounds.
+    pub fn standard() -> Limits {
+        Limits {
+            raw: MAX_RAW_BYTES,
+            archive: MAX_ARCHIVE_BYTES,
+            entry: MAX_ENTRY_BYTES,
+            entries: MAX_ENTRIES,
+            components: MAX_COMPONENTS,
+        }
+    }
+
+    /// The same shape, small enough that a fixture reaches every bound.
+    pub fn tiny() -> Limits {
+        Limits {
+            raw: 4096,
+            archive: 8192,
+            entry: 1024,
+            entries: 8,
+            components: 3,
+        }
+    }
+}

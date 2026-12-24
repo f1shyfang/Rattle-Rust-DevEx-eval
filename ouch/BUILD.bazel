@@ -1,0 +1,25 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_test")
+
+# The `ouch` program: `src/main.rt`, over the verified zlib codec that Rattle's `examples/zlib`
+# already carries. Stage 2 adds the tar layer -- `tar` is the format, `manifest` the paths, `pack`
+# and `unpack` the commands -- which is plain verified Rattle apart from the file calls, and every
+# crate below it is proved by its own package. Stage 3 adds gzip: `src/gzip.rt` is the RFC 1952
+# framing around that codec, and `@rattle//examples/zlib/common` is a direct dependency so that this
+# crate's `specs/` and `src/codec.rt` can state the codec's own contract
+# (`Rattle.common.specs.Claims`) rather than restating its bound.
+rattle_binary(
+    name = "ouch",
+    deps = [
+        "@rattle//library/std",
+        "@rattle//examples/zlib/common",
+        "@rattle//examples/zlib/variants/faster:codec",
+    ],
+)
+
+# Native coverage for this crate is the two synthetic raw DEFLATE round trips in
+# `src/tests.rt`, run by `bazel test //:ouch_test`.
+rattle_test(
+    name = "ouch_test",
+    crate = ":ouch",
+    size = "small",
+)

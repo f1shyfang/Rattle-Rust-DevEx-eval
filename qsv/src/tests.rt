@@ -1,0 +1,742 @@
+//! The crate's cases for the decoder, the writer, the caps and the round trip between them.
+//!
+//! A test may panic, so a false `assert!` costs no proof: it fails when it runs. The decoder is
+//! driven a byte at a time here, which is exactly what the transport does with it, so a case pins
+//! the state machine without a descriptor behind it. What the transport itself does -- reading a
+//! file or a pipe a chunk at a time -- is pinned by `tests/differential.py`, which runs the program.
+
+use crate::caps;
+use crate::csv_reader::{joined, Decoder, ReadError, Record};
+use crate::csv_writer::Writer;
+use std::string::String;
+use std::vec::Vec;
+
+/// The bytes of `text`.
+fn field_bytes(text: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(text.as_bytes());
+    out
+}
+
+/// Whether two byte strings hold the same bytes.
+fn same(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut at = 0;
+    while at < left.len() {
+        if left[at] != right[at] {
+            return false;
+        }
+        at += 1;
+    }
+    true
+}
+
+/// Whether field `index` of `record` holds `expected`.
+fn field_is(record: &Record, index: usize, expected: &[u8]) -> bool {
+    match record.field(index) {
+        Some(bytes) => same(bytes, expected),
+        None => false,
+    }
+}
+
+/// A field of `count` `a` bytes, built without spelling them all out.
+fn long_field(count: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    while out.len() < count {
+        out.push(b'a');
+    }
+    out
+}
+
+/// A record of `count` one-byte fields, spelled with commas, without its terminator.
+fn many_fields(count: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut at = 0;
+    while at < count {
+        if at > 0 {
+            out.push(b',');
+        }
+        out.push(b'a');
+        at += 1;
+    }
+    out
+}
+
+/// The fields `items`, as a record's field list.
+fn fields_of_list(items: &[&str]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut at = 0;
+    while at < items.len() {
+        out.push(field_bytes(items[at]));
+        at += 1;
+    }
+    out
+}
+
+/// The fields of `record`, as byte vectors.
+fn fields_of(record: &Record) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut at = 0;
+    while at < record.width() {
+        let mut field: Vec<u8> = Vec::new();
+        match record.field(at) {
+            Some(bytes) => field.extend_from_slice(bytes),
+            None => {}
+        }
+        out.push(field);
+        at += 1;
+    }
+    out
+}
+
+/// Every record of `bytes`, each one its fields joined by `|`, in order.
+fn shapes(bytes: &[u8], delimiter: u8) -> Vec<String> {
+    let mut decoder = Decoder::new(delimiter);
+    let mut out: Vec<String> = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let ended = match decoder.step(bytes[at]) {
+            Ok(ended) => ended,
+            Err(_) => {
+                out.push(String::from("refused"));
+                return out;
+            }
+        };
+        if ended {
+            out.push(joined(decoder.record(), "|"));
+        }
+        at += 1;
+    }
+    match decoder.end() {
+        Ok(true) => out.push(joined(decoder.record(), "|")),
+        Ok(false) => {}
+        Err(_) => out.push(String::from("refused")),
+    }
+    out
+}
+
+/// The first record of `bytes`, as its fields' bytes, or no field when it is refused.
+fn first_record(bytes: &[u8], delimiter: u8) -> Vec<Vec<u8>> {
+    let mut decoder = Decoder::new(delimiter);
+    let mut at = 0;
+    while at < bytes.len() {
+        match decoder.step(bytes[at]) {
+            Ok(true) => return fields_of(decoder.record()),
+            Ok(false) => {}
+            Err(_) => return Vec::new(),
+        }
+        at += 1;
+    }
+    match decoder.end() {
+        Ok(true) => fields_of(decoder.record()),
+        _ => Vec::new(),
+    }
+}
+
+/// The decoder after reading through its first whole record.
+fn one_record(bytes: &[u8], delimiter: u8) -> Decoder {
+    let mut decoder = Decoder::new(delimiter);
+    let mut at = 0;
+    while at < bytes.len() {
+        match decoder.step(bytes[at]) {
+            Ok(true) => return decoder,
+            Ok(false) => {}
+            Err(_) => return decoder,
+        }
+        at += 1;
+    }
+    decoder
+}
+
+/// The sentence of a refusal, as text.
+fn sentence(error: &ReadError) -> String {
+    let bytes = error.message(None);
+    let mut out = String::new();
+    match std::str::from_utf8(bytes.as_slice()) {
+        Ok(text) => out.push_str(text),
+        Err(_) => out.push_str("<bytes>"),
+    }
+    out
+}
+
+/// The sentence of the first refusal of `bytes`, or `accepted`.
+fn refusal(bytes: &[u8], delimiter: u8) -> String {
+    let mut decoder = Decoder::new(delimiter);
+    let mut at = 0;
+    while at < bytes.len() {
+        match decoder.step(bytes[at]) {
+            Ok(_) => {}
+            Err(error) => return sentence(&error),
+        }
+        at += 1;
+    }
+    match decoder.end() {
+        Ok(_) => String::from("accepted"),
+        Err(error) => sentence(&error),
+    }
+}
+
+/// The bytes that `records` render to, every record ended by an LF.
+fn render_all(records: &Vec<Vec<Vec<u8>>>) -> Vec<u8> {
+    let mut writer = Writer::new();
+    let mut out: Vec<u8> = Vec::new();
+    let mut record = 0;
+    while record < records.len() {
+        writer.begin();
+        let mut at = 0;
+        while at < records[record].len() {
+            match writer.field(records[record][at].as_slice()) {
+                Ok(()) => {}
+                Err(_) => return out,
+            }
+            at += 1;
+        }
+        match writer.finish() {
+            Ok(()) => {}
+            Err(_) => return out,
+        }
+        out.extend_from_slice(writer.rendered());
+        record += 1;
+    }
+    out
+}
+
+/// Every record of `bytes` as its fields' bytes.
+fn records_of(bytes: &[u8], delimiter: u8) -> Vec<Vec<Vec<u8>>> {
+    let mut decoder = Decoder::new(delimiter);
+    let mut out: Vec<Vec<Vec<u8>>> = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        match decoder.step(bytes[at]) {
+            Ok(true) => out.push(fields_of(decoder.record())),
+            Ok(false) => {}
+            Err(_) => return out,
+        }
+        at += 1;
+    }
+    match decoder.end() {
+        Ok(true) => out.push(fields_of(decoder.record())),
+        Ok(false) => {}
+        Err(_) => {}
+    }
+    out
+}
+
+// ---- The decoder
+
+#[test]
+fn reads_one_record_per_line() {
+    assert!(shapes(b"a,b\n1,2\n3,4\n", b',') == strings(&["a|b", "1|2", "3|4"]));
+}
+
+#[test]
+fn a_last_record_needs_no_terminator() {
+    assert!(shapes(b"a,b\n1,2", b',') == strings(&["a|b", "1|2"]));
+}
+
+#[test]
+fn skips_blank_physical_lines() {
+    // Before the first record, between records and after the last one.
+    assert!(shapes(b"\n\n\na,b\n\n\nc\n\n\r\n", b',') == strings(&["a|b", "c"]));
+    assert!(shapes(b"", b',') == strings(&[]));
+    assert!(shapes(b"\n", b',') == strings(&[]));
+    assert!(shapes(b"\r\n\r\n", b',') == strings(&[]));
+    assert!(shapes(b"\r", b',') == strings(&[]));
+}
+
+#[test]
+fn accepts_lf_crlf_and_a_bare_cr() {
+    assert!(shapes(b"a\nb\r\nc\rd", b',') == strings(&["a", "b", "c", "d"]));
+    // A CR that ends a record and the LF after it are one terminator, not a terminator and a blank
+    // line.
+    assert!(shapes(b"a\r\n\r\nb", b',') == strings(&["a", "b"]));
+}
+
+#[test]
+fn keeps_every_empty_field() {
+    assert!(first_record(b"a,,b\n", b',') == fields_of_list(&["a", "", "b"]));
+    assert!(first_record(b",,\n", b',') == fields_of_list(&["", "", ""]));
+    assert!(first_record(b",\n", b',') == fields_of_list(&["", ""]));
+    assert!(first_record(b"a,\n", b',') == fields_of_list(&["a", ""]));
+    assert!(first_record(b",", b',') == fields_of_list(&["", ""]));
+    // A record of one empty quoted field is one field, and not a blank line.
+    assert!(first_record(b"\"\"\n", b',') == fields_of_list(&[""]));
+    assert!(first_record(b"\"\"", b',') == fields_of_list(&[""]));
+}
+
+#[test]
+fn keeps_whitespace_as_data() {
+    assert!(first_record(b" a , b \n", b',') == fields_of_list(&[" a ", " b "]));
+    assert!(first_record(b"\t a\n", b',') == fields_of_list(&["\t a"]));
+}
+
+#[test]
+fn quoted_fields_hold_separators_line_ends_and_quotes() {
+    assert!(first_record(b"\"a,b\",c\n", b',') == fields_of_list(&["a,b", "c"]));
+    assert!(first_record(b"\"a\nb\",c\n", b',') == fields_of_list(&["a\nb", "c"]));
+    assert!(first_record(b"\"a\r\nb\"\n", b',') == fields_of_list(&["a\r\nb"]));
+    assert!(first_record(b"\"a\"\"b\"\n", b',') == fields_of_list(&["a\"b"]));
+    assert!(first_record(b"\"\"\"\"\n", b',') == fields_of_list(&["\""]));
+    // The whole field is quoted, so the quote inside it is doubled: `a,"b",c`.
+    assert!(first_record(b"\"a,\"\"b\"\",c\"\n", b',') == fields_of_list(&["a,\"b\",c"]));
+}
+
+#[test]
+fn a_quote_inside_unquoted_data_is_refused() {
+    assert!(
+        refusal(b"a\"b\n", b',')
+            == String::from("CSV error: record 1, byte offset 1: a quote inside an unquoted field")
+    );
+    // The record and the offset are the logical ones, not the physical line's: the quote stands at
+    // the eighth byte of the input, which is the end of the third record's first field.
+    assert!(
+        refusal(b"a\nb,c\nx\"y\n", b',')
+            == String::from("CSV error: record 3, byte offset 7: a quote inside an unquoted field")
+    );
+}
+
+#[test]
+fn text_after_a_closing_quote_is_refused() {
+    assert!(
+        refusal(b"\"a\"b\n", b',')
+            == String::from("CSV error: record 1, byte offset 3: text after a closing quote")
+    );
+    assert!(
+        refusal(b"\"a\" b\n", b',')
+            == String::from("CSV error: record 1, byte offset 3: text after a closing quote")
+    );
+}
+
+#[test]
+fn a_quoted_field_the_input_ends_inside_is_refused() {
+    assert!(
+        refusal(b"\"a", b',')
+            == String::from("CSV error: record 1, byte offset 2: the input ends inside a quoted field")
+    );
+    // The offset is just past the input's last byte, which is where the field never ended.
+    assert!(
+        refusal(b"a,b\n\"c\nd", b',')
+            == String::from("CSV error: record 2, byte offset 8: the input ends inside a quoted field")
+    );
+}
+
+#[test]
+fn a_crlf_inside_a_quoted_field_is_data() {
+    assert!(first_record(b"\"a\r\nb\",c\r\n", b',') == fields_of_list(&["a\r\nb", "c"]));
+}
+
+#[test]
+fn strips_one_leading_byte_order_mark_only() {
+    assert!(first_record(b"\xEF\xBB\xBFa,b\n", b',') == fields_of_list(&["a", "b"]));
+    // A second mark is data, and so is a mark at the start of a later record.
+    let mut expected: Vec<Vec<u8>> = Vec::new();
+    let mut field: Vec<u8> = Vec::new();
+    field.extend_from_slice(b"\xEF\xBB\xBF");
+    field.push(b'a');
+    expected.push(field);
+    assert!(first_record(b"\xEF\xBB\xBF\xEF\xBB\xBFa\n", b',') == expected);
+    assert!(first_record(b"\xEF\xBB\xBFa\n\xEF\xBB\xBFb\n", b',') == fields_of_list(&["a"]));
+    // Fewer than three bytes, one of them the mark's first: no mark to strip.
+    let mut short: Vec<Vec<u8>> = Vec::new();
+    let mut one: Vec<u8> = Vec::new();
+    one.push(0xEF);
+    short.push(one);
+    assert!(first_record(b"\xEF", b',') == short);
+}
+
+#[test]
+fn keeps_nul_and_bytes_that_are_not_utf8() {
+    let mut expected: Vec<Vec<u8>> = Vec::new();
+    let mut field: Vec<u8> = Vec::new();
+    field.push(0x00);
+    field.push(0xFF);
+    field.push(0x41);
+    expected.push(field);
+    assert!(first_record(b"\x00\xFFA\n", b',') == expected);
+}
+
+#[test]
+fn reads_another_delimiter() {
+    assert!(shapes(b"a\tb\n1\t2\n", b'\t') == strings(&["a|b", "1|2"]));
+    assert!(shapes(b"a;b\n1;2\n", b';') == strings(&["a|b", "1|2"]));
+    // The comma is data when the delimiter is not one.
+    assert!(first_record(b"a,b\tc\n", b'\t') == fields_of_list(&["a,b", "c"]));
+}
+
+#[test]
+fn a_record_reuses_the_buffers_of_the_last_one() {
+    // The second record is narrower than the first, and the third is wider again: neither may see
+    // a byte of the other.
+    assert!(
+        shapes(b"a,b,c\n1\nw,x,y,z\n", b',')
+            == strings(&["a|b|c", "1", "w|x|y|z"])
+    );
+}
+
+#[test]
+fn a_record_may_hold_4096_fields_and_not_4097() {
+    let mut at_cap = many_fields(caps::MAX_FIELDS);
+    at_cap.push(b'\n');
+    assert!(shapes(at_cap.as_slice(), b',').len() == 1);
+
+    let mut over = many_fields(caps::MAX_FIELDS + 1);
+    over.push(b'\n');
+    assert!(
+        refusal(over.as_slice(), b',')
+            == String::from("CSV error: record 1 holds more than 4096 fields")
+    );
+}
+
+#[test]
+fn a_record_may_hold_the_byte_cap_and_not_one_more() {
+    let mut at_cap: Vec<u8> = long_field(caps::MAX_RECORD_BYTES);
+    at_cap.push(b'\n');
+    assert!(shapes(at_cap.as_slice(), b',').len() == 1);
+
+    let mut over: Vec<u8> = long_field(caps::MAX_RECORD_BYTES + 1);
+    over.push(b'\n');
+    assert!(
+        refusal(over.as_slice(), b',')
+            == String::from("CSV error: record 1 is longer than 8388608 bytes")
+    );
+}
+
+#[test]
+fn the_terminator_is_not_charged_and_each_quote_is() {
+    // A field of exactly the cap, with a quoted spelling, is charged for both quotes.
+    let mut quoted: Vec<u8> = Vec::new();
+    quoted.push(b'"');
+    quoted.extend_from_slice(long_field(caps::MAX_RECORD_BYTES - 2).as_slice());
+    quoted.push(b'"');
+    quoted.push(b'\n');
+    assert!(shapes(quoted.as_slice(), b',').len() == 1);
+
+    // One more data byte makes the spelling one past the cap.
+    let mut over: Vec<u8> = Vec::new();
+    over.push(b'"');
+    over.extend_from_slice(long_field(caps::MAX_RECORD_BYTES - 1).as_slice());
+    over.push(b'"');
+    over.push(b'\n');
+    assert!(
+        refusal(over.as_slice(), b',')
+            == String::from("CSV error: record 1 is longer than 8388608 bytes")
+    );
+}
+
+#[test]
+fn a_separator_is_charged_to_the_record() {
+    // 4096 one-byte fields and the 4095 separators between them are 8191 bytes of spelling, which
+    // is well inside the byte cap, and exactly one record.
+    let mut bytes = many_fields(caps::MAX_FIELDS);
+    bytes.push(b'\n');
+    assert!(shapes(bytes.as_slice(), b',').len() == 1);
+}
+
+#[test]
+fn the_charge_is_every_byte_between_the_two_terminators() {
+    // A quoted field and an unquoted one, their two quotes and the separator between them: the
+    // record is charged for all of it, so the last byte is the one that reaches the cap.
+    let quoted = 4194302;
+    let unquoted = 4194303;
+    let mut at_cap: Vec<u8> = Vec::new();
+    at_cap.push(b'"');
+    at_cap.extend_from_slice(long_field(quoted).as_slice());
+    at_cap.push(b'"');
+    at_cap.push(b',');
+    at_cap.extend_from_slice(long_field(unquoted).as_slice());
+    at_cap.push(b'\n');
+    assert!(at_cap.len() == caps::MAX_RECORD_BYTES + 1);
+    assert!(shapes(at_cap.as_slice(), b',').len() == 1);
+
+    // One byte more of the unquoted field is one byte past the cap.
+    let mut over: Vec<u8> = Vec::new();
+    over.push(b'"');
+    over.extend_from_slice(long_field(quoted).as_slice());
+    over.push(b'"');
+    over.push(b',');
+    over.extend_from_slice(long_field(unquoted + 1).as_slice());
+    over.push(b'\n');
+    assert!(
+        refusal(over.as_slice(), b',')
+            == String::from("CSV error: record 1 is longer than 8388608 bytes")
+    );
+}
+
+#[test]
+fn a_cr_before_a_record_keeps_the_byte_it_replays() {
+    // A bare CR at the start of a record is a pending CR, and the byte after it begins the record:
+    // it is read again from the start of the record rather than dropped.
+    assert!(shapes(b"\r1,2\r", b',') == strings(&["1|2"]));
+    assert!(shapes(b"a\r\r1\r", b',') == strings(&["a", "1"]));
+    // A CR that ends a record and the LF after it are one terminator, and a CRLF line that holds no
+    // field is still skipped.
+    assert!(shapes(b"a,b\r\n\r\n1,2\r\n", b',') == strings(&["a|b", "1|2"]));
+}
+
+// ---- The writer
+
+#[test]
+fn writes_comma_separated_fields_ended_by_one_lf() {
+    let mut writer = Writer::new();
+    writer.begin();
+    assert!(writer.field(b"a").is_ok());
+    assert!(writer.field(b"b").is_ok());
+    assert!(writer.finish().is_ok());
+    assert!(same(writer.rendered(), b"a,b\n"));
+}
+
+#[test]
+fn quotes_a_field_that_holds_a_comma_a_quote_a_cr_or_an_lf() {
+    let mut writer = Writer::new();
+    writer.begin();
+    assert!(writer.field(b"a,b").is_ok());
+    assert!(writer.finish().is_ok());
+    assert!(same(writer.rendered(), b"\"a,b\"\n"));
+
+    let mut quoted = Writer::new();
+    quoted.begin();
+    assert!(quoted.field(b"a\"b").is_ok());
+    assert!(quoted.finish().is_ok());
+    assert!(same(quoted.rendered(), b"\"a\"\"b\"\n"));
+
+    let mut multiline = Writer::new();
+    multiline.begin();
+    assert!(multiline.field(b"a\nb").is_ok());
+    assert!(multiline.finish().is_ok());
+    assert!(same(multiline.rendered(), b"\"a\nb\"\n"));
+
+    let mut carried = Writer::new();
+    carried.begin();
+    assert!(carried.field(b"a\rb").is_ok());
+    assert!(carried.finish().is_ok());
+    assert!(same(carried.rendered(), b"\"a\rb\"\n"));
+}
+
+#[test]
+fn a_lone_empty_field_is_quoted_and_an_empty_field_beside_another_is_not() {
+    let mut lone = Writer::new();
+    lone.begin();
+    assert!(lone.field(b"").is_ok());
+    assert!(lone.finish().is_ok());
+    assert!(same(lone.rendered(), b"\"\"\n"));
+
+    let mut among = Writer::new();
+    among.begin();
+    assert!(among.field(b"a").is_ok());
+    assert!(among.field(b"").is_ok());
+    assert!(among.finish().is_ok());
+    assert!(same(among.rendered(), b"a,\n"));
+
+    // A record of no field at all is a blank line, which the reader skips.
+    let mut none = Writer::new();
+    none.begin();
+    assert!(none.finish().is_ok());
+    assert!(same(none.rendered(), b"\n"));
+}
+
+#[test]
+fn protects_the_mark_only_at_the_start_of_the_output() {
+    let mut first = Writer::new();
+    first.begin();
+    assert!(first.field(b"\xEF\xBB\xBFa").is_ok());
+    assert!(first.finish().is_ok());
+    assert!(same(first.rendered(), b"\"\xEF\xBB\xBFa\"\n"));
+
+    // A later field of that first record is data already, so the mark needs no quote of its own.
+    let mut later = Writer::new();
+    later.begin();
+    assert!(later.field(b"x").is_ok());
+    assert!(later.field(b"\xEF\xBB\xBFa").is_ok());
+    assert!(later.finish().is_ok());
+    assert!(same(later.rendered(), b"x,\xEF\xBB\xBFa\n"));
+
+    // So is the first field of every record after the first: the reader strips one mark, at the
+    // start of the input, and nothing after that mark is stripped.
+    let mut after = Writer::new();
+    after.begin();
+    assert!(after.field(b"a").is_ok());
+    assert!(after.finish().is_ok());
+    assert!(same(after.rendered(), b"a\n"));
+    after.begin();
+    assert!(after.field(b"\xEF\xBB\xBFa").is_ok());
+    assert!(after.finish().is_ok());
+    assert!(same(after.rendered(), b"\xEF\xBB\xBFa\n"));
+}
+
+#[test]
+fn refuses_a_rendered_record_past_the_cap() {
+    // Three bytes and the LF that ends the record are four, and its cap is three.
+    let mut over = Writer::with_limit(3);
+    over.begin();
+    assert!(over.field(b"abc").is_ok());
+    assert!(over.finish().is_err());
+
+    // Three bytes and that LF are exactly the cap.
+    let mut exact = Writer::with_limit(4);
+    exact.begin();
+    assert!(exact.field(b"abc").is_ok());
+    assert!(exact.finish().is_ok());
+    assert!(same(exact.rendered(), b"abc\n"));
+
+    // Two empty fields need a comma between them and the LF after them.
+    let mut pair = Writer::with_limit(3);
+    pair.begin();
+    assert!(pair.field(b"").is_ok());
+    assert!(pair.field(b"").is_ok());
+    assert!(pair.finish().is_ok());
+    assert!(same(pair.rendered(), b",\n"));
+}
+
+#[test]
+fn the_standard_writer_holds_32_mib() {
+    assert!(caps::MAX_RENDER_RECORD == 33554432);
+}
+
+// ---- The round trip
+
+#[test]
+fn writes_a_record_that_reads_back_as_the_same_fields() {
+    let mut records: Vec<Vec<Vec<u8>>> = Vec::new();
+    records.push(fields_of_list(&["a", "b"]));
+    records.push(fields_of_list(&["", ""]));
+    records.push(fields_of_list(&[""]));
+    records.push(fields_of_list(&["a,b", "c\"d"]));
+    records.push(fields_of_list(&["a\nb", "c\r\nd"]));
+    records.push(fields_of_list(&["\r", "\n"]));
+    records.push(fields_of_list(&[" a ", "\tb"]));
+    let mut with_mark: Vec<Vec<u8>> = Vec::new();
+    let mut mark_field: Vec<u8> = Vec::new();
+    mark_field.extend_from_slice(b"\xEF\xBB\xBF");
+    mark_field.push(b'a');
+    with_mark.push(mark_field);
+    records.push(with_mark);
+    let mut with_null: Vec<Vec<u8>> = Vec::new();
+    let mut null_field: Vec<u8> = Vec::new();
+    null_field.push(0x00);
+    null_field.push(0xFF);
+    with_null.push(null_field);
+    records.push(with_null);
+
+    let bytes = render_all(&records);
+    let read_back = records_of(bytes.as_slice(), b',');
+    assert!(read_back == records);
+}
+
+#[test]
+fn the_round_trip_holds_for_every_short_record_of_a_quoted_field() {
+    // A partition cannot reach the decoder -- it takes one byte at a time -- so what is left to pin
+    // here is the layout itself, over records that hold a separator, a quote, a line end and an
+    // empty field. `tests/differential.py` hands the same records to a real pipe one byte at a time.
+    let mut records: Vec<Vec<Vec<u8>>> = Vec::new();
+    records.push(fields_of_list(&["a,b", "c\"d", ""]));
+    records.push(fields_of_list(&["x\ny", "\r"]));
+    records.push(fields_of_list(&[""]));
+    let bytes = render_all(&records);
+    let whole = records_of(bytes.as_slice(), b',');
+    assert!(whole == records);
+}
+
+// ---- The caps
+
+#[test]
+fn the_caps_are_the_numbers_the_brief_states() {
+    assert!(caps::MAX_RECORD_BYTES == 8388608);
+    assert!(caps::MAX_FIELDS == 4096);
+    assert!(caps::MAX_SELECTOR_BYTES == 16384);
+    assert!(caps::MAX_PROJECTED == 4096);
+    assert!(caps::MAX_RENDER_RECORD == 33554432);
+}
+
+#[test]
+fn a_byte_is_admitted_below_the_cap_and_refused_at_it() {
+    assert!(caps::admits_byte(0));
+    assert!(caps::admits_byte(caps::MAX_RECORD_BYTES - 1));
+    assert!(!caps::admits_byte(caps::MAX_RECORD_BYTES));
+    assert!(caps::byte_grew(caps::MAX_RECORD_BYTES - 1) == caps::MAX_RECORD_BYTES);
+}
+
+#[test]
+fn a_field_is_admitted_below_the_cap_and_refused_at_it() {
+    assert!(caps::admits_field(0));
+    assert!(caps::admits_field(caps::MAX_FIELDS - 1));
+    assert!(!caps::admits_field(caps::MAX_FIELDS));
+    assert!(caps::field_grew(caps::MAX_FIELDS - 1) == caps::MAX_FIELDS);
+}
+
+#[test]
+fn an_entry_is_admitted_below_the_cap_and_refused_at_it() {
+    assert!(caps::admits_entry(0));
+    assert!(caps::admits_entry(caps::MAX_PROJECTED - 1));
+    assert!(!caps::admits_entry(caps::MAX_PROJECTED));
+    assert!(caps::entry_grew(caps::MAX_PROJECTED - 1) == caps::MAX_PROJECTED);
+}
+
+#[test]
+fn fits_counts_the_bytes_held_plus_the_bytes_asked_for() {
+    assert!(caps::fits(0, 4, 4));
+    assert!(caps::fits(3, 1, 4));
+    assert!(!caps::fits(4, 1, 4));
+    // A request that would leave the number type does not fit.
+    assert!(!caps::fits(18446744073709551615, 1, 18446744073709551615));
+}
+
+#[test]
+fn needs_quote_names_the_four_bytes_that_must_be_quoted() {
+    assert!(caps::needs_quote(b','));
+    assert!(caps::needs_quote(b'"'));
+    assert!(caps::needs_quote(b'\n'));
+    assert!(caps::needs_quote(b'\r'));
+    assert!(!caps::needs_quote(b'a'));
+    assert!(!caps::needs_quote(b';'));
+    assert!(!caps::needs_quote(0x00));
+}
+
+#[test]
+fn the_counters_and_the_orders_are_the_ones_the_modules_call() {
+    assert!(caps::within(0, 1));
+    assert!(!caps::within(1, 1));
+    assert!(caps::position_ok(1, 1));
+    assert!(!caps::position_ok(0, 1));
+    assert!(!caps::position_ok(2, 1));
+    assert!(caps::ordered(0, 0));
+    assert!(!caps::ordered(1, 0));
+    assert!(caps::stop_of(2, 3) == Some(5));
+    assert!(caps::stop_of(18446744073709551615, 1) == None);
+    assert!(caps::member(1, 3, 1, false));
+    assert!(caps::member(1, 3, 2, false));
+    assert!(!caps::member(1, 3, 3, false));
+    assert!(!caps::member(1, 3, 0, false));
+    assert!(caps::member(1, 3, 0, true));
+    assert!(!caps::member(1, 3, 1, true));
+    assert!(caps::span_low(3, 1) == 1);
+    assert!(caps::span_high(3, 1) == 3);
+    assert!(caps::span_size(0, 0) == 1);
+    assert!(caps::span_size(1, 3) == 3);
+    assert!(caps::span_down(1, 3, 0) == 3);
+    assert!(caps::span_down(1, 3, 2) == 1);
+    assert!(caps::span_up(1, 3, 0) == 1);
+    assert!(caps::span_up(1, 3, 2) == 3);
+}
+
+#[test]
+fn the_decoder_reports_the_records_it_emitted() {
+    let decoder = one_record(b"a,b\nc\n", b',');
+    assert!(decoder.records() == 1);
+    assert!(decoder.record().width() == 2);
+    assert!(field_is(decoder.record(), 0, b"a"));
+    assert!(field_is(decoder.record(), 1, b"b"));
+    assert!(decoder.record().field(2).is_none());
+}
+
+/// `items` as a list of owned texts.
+fn strings(items: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut at = 0;
+    while at < items.len() {
+        out.push(String::from(items[at]));
+        at += 1;
+    }
+    out
+}

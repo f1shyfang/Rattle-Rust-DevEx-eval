@@ -1,0 +1,32 @@
+#![dialect(Rust)]
+
+//! One decimal rendering, for every sentence this crate writes.
+//!
+//! The reader names a record and a byte offset, the selector a position and a width, the slice two
+//! range ends and the commands a width and a count, and they all spell a number the same way. The
+//! loop below writes the digits least significant first into a fixed array of twenty digits -- the
+//! most a `usize` can hold -- and then copies them out, so nothing is allocated and no message can
+//! print a wrong number.
+
+use std::vec::Vec;
+
+/// Appends `value` in decimal to `out`.
+pub fn push(out: &mut Vec<u8>, value: usize) {
+    let mut digits = [b'0'; 20];
+    let mut at = digits.len();
+    let mut left = value;
+    loop {
+        at -= 1;
+        let digit = left % 10;
+        digits[at] = b'0' + digit as u8;
+        left /= 10;
+        if left == 0 {
+            break;
+        }
+    }
+    let mut index = at;
+    while index < digits.len() {
+        out.push(digits[index]);
+        index += 1;
+    }
+}

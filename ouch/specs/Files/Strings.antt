@@ -1,0 +1,50 @@
+-- The one fact that `src/files.rt` needs about a name, and that the standard library's two specs
+-- state in their own words.
+--
+-- `CStrings.is_terminated` walks a list of bytes and asks for a zero at its end and none before it.
+-- `Linux.ends_at_first_zero` walks the same bytes to the same end. The two say the same thing, and
+-- `agrees` is the induction that says so; `is_string_if_terminated` adds `Linux.is_string`'s other
+-- half, the 4096-byte bound.
+--
+-- This is the bridge behind `Terminated::as_linux`'s contract: `CString::as_bytes_with_nul` gives
+-- `CStrings.IsTerminated`, the check in that function gives the bound, and a caller gets
+-- `Linux.is_string` -- the fact that every `os::linux` call that takes a name states it needs.
+
+from Prim.Native.Nat use compare, suc, zero, ℕ, ◌≤◌
+from Rattle.std.specs.System.CStrings use is_terminated
+from Rattle.std.specs.System.Linux use ends_at_first_zero, is_string
+from native.Bool use eqb-eq-false_iff, is_eq, leb, leb-eq-true_iff
+from native.List use length
+from native.Nat use suc-ne-zero
+from std.Bool use Bool, false, not, true, ◌&&◌, and-eq-true_iff
+from std.List use List, [], ◌∷◌
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+-- Both walk to the last byte, and both refuse a zero before it. `is_terminated` takes the bytes one
+-- at a time while at least two are left; `ends_at_first_zero` skips every leading successor at once,
+-- so the induction is on the tail that both still have to look at.
+--
+-- A successor is never the zero that would end the name, which is the one step that a definition
+-- alone cannot take: `compare (suc n) zero` reads the `n`, so `not (is_eq (compare (suc n) zero))`
+-- stays put until `suc-ne-zero` says that the two differ.
+pub agrees : (bytes : List ℕ) → is_terminated bytes ≡ ends_at_first_zero bytes
+agrees [] = refl
+agrees (zero ∷ []) = refl
+agrees (suc n ∷ []) =
+    let is_false : is_eq (compare (suc n) zero) ≡ false =
+        (eqb-eq-false_iff (suc n) zero).1 (suc-ne-zero n) in
+    rw is_false refl
+agrees (zero ∷ (_ ∷ _)) = refl
+agrees (suc n ∷ (byte ∷ rest)) =
+    let is_false : is_eq (compare (suc n) zero) ≡ false =
+        (eqb-eq-false_iff (suc n) zero).1 (suc-ne-zero n) in
+    rw is_false (agrees (byte ∷ rest))
+
+-- A name that ends at its only zero, and that Linux reads all of, is a string for `os::linux`.
+pub is_string_if_terminated : (bytes : List ℕ)
+    → is_terminated bytes ≡ true
+    → length bytes ≤ 4096
+    → is_string bytes ≡ true
+is_string_if_terminated bytes terminated is_short =
+    (and-eq-true_iff (ends_at_first_zero bytes) (leb (length bytes) 4096)).1
+      (sym (agrees bytes) ∙ terminated, (leb-eq-true_iff (length bytes) 4096).1 is_short)

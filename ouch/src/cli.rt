@@ -1,0 +1,331 @@
+#![dialect(Rust)]
+
+//! The command line of stage 3: `compress`, `list` and `decompress` over tar and gzip.
+//!
+//! ```text
+//! ouch compress|c INPUT... OUT.tar [-q]
+//! ouch list|l|ls ARCHIVE.tar [-q]
+//! ouch decompress|d ARCHIVE.tar -d NEW_DIR [-q]
+//! ouch -h | --help
+//! ouch -V | --version
+//! ```
+//!
+//! `--quiet`/`-q` is global and silences every output, so a quiet success writes nothing at all.
+//! A `--` ends the options: every word after it is a positional, even one that starts with a dash.
+//!
+//! # Statuses
+//!
+//! - 0 for success;
+//! - 1 for an archive, a name or an input that the subset refuses, or a call that failed;
+//! - 2 for a misuse of the command line.
+//!
+//! Every failure is one sentence on standard error, and the status says which kind it was, so a
+//! caller can tell a misuse from a bad archive without reading the message.
+//!
+//! # What this subset leaves out
+//!
+//! The oracle's own words are not reproduced: its `[INFO]` lines are absent, so a quiet run is the
+//! one that compares byte for byte. `list` does write the oracle's `Archive: "..."` line, since it
+//! is the one line that names what is being read; a `.gz` that holds one file has no headers, so
+//! `list` refuses it as data (status 1, the status the oracle answers). `decompress` needs `--dir`,
+//! and refuses a destination that is already there. `README.md` states the differences in full.
+
+use crate::errors::{Failure, Usage};
+use crate::limits::Limits;
+use crate::pack;
+use crate::unpack;
+use std::env;
+use std::io;
+use std::vec::Vec;
+
+/// What `-h`/`--help` writes.
+pub const HELP: &[u8] = b"ouch 0.8.3\n\
+An archive compressor and decompressor, in Rattle.\n\
+\n\
+Usage: ouch compress|c INPUT... OUT [-q]\n\
+       ouch list|l|ls ARCHIVE [-q]\n\
+       ouch decompress|d ARCHIVE -d NEW_DIR [-q]\n\
+       ouch -h | --help\n\
+       ouch -V | --version\n\
+\n\
+OUT and ARCHIVE end in .tar, .tar.gz, .tgz or .gz: a .tar is the tar itself, a .tar.gz or a\n\
+.tgz is one gzip member over that same tar, and a .gz is one gzip member over one regular file.\n\
+list shows a tar's headers, so a .gz that holds one file has nothing to list.\n\
+\n\
+Options:\n\
+  -q, --quiet    silence every output\n\
+  -d, --dir DIR  the new directory that decompress unpacks into\n\
+      --         end the options; every word after it is a positional\n\
+\n\
+The tar formats read and written are ustar and GNU, for regular files and directories. Links,\n\
+sparse files, devices, pipes and extension records are refused. The bounds are 32 MiB of raw\n\
+input, 64 MiB of decoded or generated archive, 32 MiB per entry, 4096 entries, 32 components\n\
+per path and 255 bytes per component.\n";
+
+/// What `-V`/`--version` writes: the oracle's own line.
+pub const VERSION: &[u8] = b"ouch 0.8.3\n";
+
+/// What a failure's line starts with.
+const PREFIX: &[u8] = b"ouch: ";
+
+/// What an operating system error follows.
+const ERRNO_START: &[u8] = b" (os error ";
+
+/// The three commands that this stage has.
+pub enum Command {
+    Compress,
+    List,
+    Decompress,
+}
+
+/// What a command line asks for.
+pub enum Asked {
+    /// `-h` or `--help`.
+    Help,
+    /// `-V` or `--version`.
+    Version,
+    /// One command with its words.
+    Run(Request),
+}
+
+/// One command line, as its words spell it.
+pub struct Request {
+    /// The command.
+    pub command: Command,
+    /// Its positionals, in order.
+    pub operands: Vec<Vec<u8>>,
+    /// What `--dir` gave, if anything.
+    pub destination: Option<Vec<u8>>,
+    /// Whether `--quiet` was given.
+    pub quiet: bool,
+}
+
+impl Command {
+    /// Whether this is the command that a test names, without a `PartialEq` on the type.
+    pub fn is_compress(&self) -> bool {
+        match self {
+            Command::Compress => true,
+            _ => false,
+        }
+    }
+
+    /// Whether this is `list`.
+    pub fn is_list(&self) -> bool {
+        match self {
+            Command::List => true,
+            _ => false,
+        }
+    }
+
+    /// Whether this is `decompress`.
+    pub fn is_decompress(&self) -> bool {
+        match self {
+            Command::Decompress => true,
+            _ => false,
+        }
+    }
+}
+
+/// Whether the bytes are exactly the text.
+fn is(word: &[u8], text: &[u8]) -> bool {
+    if word.len() != text.len() {
+        return false;
+    }
+    let mut at = 0;
+    while at < word.len() {
+        if word[at] != text[at] {
+            return false;
+        }
+        at += 1;
+    }
+    true
+}
+
+/// Runs the command line: status 0 for success, 1 for a failure, 2 for a misuse.
+#[unconfined]
+pub fn run() -> u8 {
+    let mut words: Vec<Vec<u8>> = Vec::new();
+    let mut arguments = env::args();
+    let _path = arguments.next_bytes();
+    while let Some(word) = arguments.next_bytes() {
+        words.push(word.to_vec());
+    }
+    match parse(words) {
+        Ok(Asked::Help) => emit(HELP),
+        Ok(Asked::Version) => emit(VERSION),
+        Ok(Asked::Run(request)) => match dispatch(&request) {
+            Ok(()) => 0,
+            Err(failure) => report(&failure),
+        },
+        Err(failure) => report(&failure),
+    }
+}
+
+/// Runs the request that the words spell.
+#[unconfined]
+fn dispatch(request: &Request) -> Result<(), Failure> {
+    let limits = Limits::standard();
+    match request.command {
+        Command::Compress => {
+            let last = request.operands.len() - 1;
+            pack::compress(&request.operands[..last], &request.operands[last], &limits)
+        }
+        Command::List => unpack::list(&request.operands[0], request.quiet, &limits),
+        Command::Decompress => {
+            let Some(destination) = &request.destination else {
+                return Err(Failure::Usage(Usage::NoDestination));
+            };
+            unpack::decompress(&request.operands[0], destination, &limits)
+        }
+    }
+}
+
+/// Reads the words into a request, or answers the misuse.
+///
+/// `--help` and `--version` are the whole command line, so they win wherever they stand before
+/// `--`. An option is one word, so `--dir` takes the word after it, and `--dir=VALUE` takes its own.
+/// An option this stage does not have is a misuse, and so is a command that it does not have.
+pub fn parse(words: Vec<Vec<u8>>) -> Result<Asked, Failure> {
+    let mut help = false;
+    let mut version = false;
+    let mut quiet = false;
+    let mut destination: Option<Vec<u8>> = None;
+    let mut command: Option<Command> = None;
+    let mut operands: Vec<Vec<u8>> = Vec::new();
+    let mut after = false;
+    let mut at = 0;
+    while at < words.len() {
+        let word = words[at].clone();
+        at += 1;
+        if !after && is(&word, b"--") {
+            after = true;
+            continue;
+        }
+        if !after && (is(&word, b"-h") || is(&word, b"--help")) {
+            help = true;
+            continue;
+        }
+        if !after && (is(&word, b"-V") || is(&word, b"--version")) {
+            version = true;
+            continue;
+        }
+        if !after && (is(&word, b"-q") || is(&word, b"--quiet")) {
+            quiet = true;
+            continue;
+        }
+        if !after && (is(&word, b"-d") || is(&word, b"--dir")) {
+            if destination.is_some() {
+                return Err(Failure::Usage(Usage::DuplicateOption));
+            }
+            if at >= words.len() {
+                return Err(Failure::Usage(Usage::MissingValue));
+            }
+            destination = Some(words[at].clone());
+            at += 1;
+            continue;
+        }
+        if !after && word.len() > 6 && is(&word[..6], b"--dir=") {
+            if destination.is_some() {
+                return Err(Failure::Usage(Usage::DuplicateOption));
+            }
+            destination = Some(word[6..].to_vec());
+            continue;
+        }
+        if !after && word.len() > 0 && word[0] == b'-' {
+            return Err(Failure::Usage(Usage::UnknownOption));
+        }
+        if command.is_none() {
+            command = Some(match_command(&word)?);
+            continue;
+        }
+        operands.push(word);
+    }
+    if help {
+        return Ok(Asked::Help);
+    }
+    if version {
+        return Ok(Asked::Version);
+    }
+    let Some(command) = command else {
+        return Err(Failure::Usage(Usage::NoCommand));
+    };
+    match command {
+        Command::Compress => {
+            if operands.len() < 2 {
+                return Err(Failure::Usage(Usage::OperandCount));
+            }
+            if destination.is_some() {
+                return Err(Failure::Usage(Usage::UnknownOption));
+            }
+        }
+        Command::List => {
+            if operands.len() != 1 || destination.is_some() {
+                return Err(Failure::Usage(Usage::OperandCount));
+            }
+        }
+        Command::Decompress => {
+            if operands.len() != 1 {
+                return Err(Failure::Usage(Usage::OperandCount));
+            }
+        }
+    }
+    Ok(Asked::Run(Request {
+        command,
+        operands,
+        destination,
+        quiet,
+    }))
+}
+
+/// The command that a word names.
+fn match_command(word: &[u8]) -> Result<Command, Failure> {
+    if is(word, b"compress") || is(word, b"c") {
+        return Ok(Command::Compress);
+    }
+    if is(word, b"list") || is(word, b"l") || is(word, b"ls") {
+        return Ok(Command::List);
+    }
+    if is(word, b"decompress") || is(word, b"d") {
+        return Ok(Command::Decompress);
+    }
+    Err(Failure::Usage(Usage::UnknownCommand))
+}
+
+/// Writes one of the two flags' outputs, and answers the status.
+#[unconfined]
+fn emit(bytes: &[u8]) -> u8 {
+    match io::write_all(1, bytes) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}
+
+/// Writes the failure on standard error, and answers its status.
+#[unconfined]
+fn report(failure: &Failure) -> u8 {
+    let mut text: Vec<u8> = Vec::new();
+    text.extend_from_slice(PREFIX);
+    text.extend_from_slice(failure.text().as_bytes());
+    if let Some(number) = failure.number() {
+        text.extend_from_slice(ERRNO_START);
+        let mut digits = [0u8; 10];
+        let mut count = 0;
+        let mut rest = (number as i64).abs() as u64;
+        loop {
+            digits[count] = b'0' + (rest % 10) as u8;
+            rest /= 10;
+            count += 1;
+            if rest == 0 {
+                break;
+            }
+        }
+        while count > 0 {
+            count -= 1;
+            text.push(digits[count]);
+        }
+        text.push(b')');
+    }
+    text.push(b'\n');
+    let _ = io::write_all(2, &text);
+    failure.status()
+}

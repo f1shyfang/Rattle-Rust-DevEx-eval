@@ -1,0 +1,423 @@
+#![dialect(Rust)]
+
+//! The paths that a caller names: the command line's inputs, outputs and destinations.
+//!
+//! A caller's path is not an archive path, so [`parse`] is a second policy, and a looser one: it
+//! takes an absolute path or a relative one, and it still refuses an empty component, `.`, `..`
+//! and a path that Linux would not take. Nothing here follows a symbolic link: [`walk`] opens one
+//! component at a time with `O_DIRECTORY | O_NOFOLLOW`, and [`read_file`] asks what stands at the
+//! leaf with `fstatat` and `AT_SYMLINK_NOFOLLOW` before it opens it, opens it with
+//! `O_NOFOLLOW | O_NONBLOCK`, and checks the open descriptor's own kind and length before it reads
+//! a byte.
+//!
+//! A relative path starts from a descriptor for `.`, so every later step is relative to an open
+//! directory even when the caller's path was relative and the process changed its directory.
+//!
+//! The caller controls these paths and the tree they name, and the assumption is that both are
+//! quiescent: no other process makes, moves or changes them while a command runs. This module
+//! checks every step it can, but it does not defend against a tree that moves underneath it.
+//!
+//! [`format_of`] is the other policy here, and it is about the archive's own name rather than its
+//! bytes: `.tar` is a tar, `.tar.gz` and `.tgz` are a tar inside one gzip member, and `.gz` is one
+//! gzip member over one file. `member_name` is where a `.gz` member's destination name comes from
+//! -- the archive operand's basename without its suffix, never the name the member's header claims --
+//! and [`member_name_of`] is that name checked by the extraction's own canonical policy, so a name
+//! the extraction would refuse is refused before anything is staged.
+
+use crate::errors::{Data, Failure, Usage};
+use crate::files::{self, Terminated};
+use crate::limits::Limits;
+use crate::tar::{KIND_FILE, check_path};
+use std::env;
+use std::fs::File;
+use std::io::{self, Read};
+use std::vec::Vec;
+
+/// The most bytes that one caller's path holds: Linux's own limit for a name it takes.
+const MAX_PATH_BYTES: usize = files::MAX_BYTES - 1;
+
+/// The most components that one caller's path holds.
+const MAX_PATH_COMPONENTS: usize = 512;
+
+/// The bytes that name the root directory.
+const ROOT: &[u8] = b"/\0";
+
+/// The bytes that name the working directory.
+const HERE: &[u8] = b".\0";
+
+/// The buffer that [`read_file`] fills: one read at a time, never the whole file at once.
+const READ_BYTES: usize = 65536;
+
+/// The longest suffix that names a tar of gzip members: the container and its compression.
+const TAR_GZ_SUFFIX: &[u8] = b".tar.gz";
+
+/// The short spelling of the same container.
+const TGZ_SUFFIX: &[u8] = b".tgz";
+
+/// The one suffix that names a tar archive alone.
+const TAR_SUFFIX: &[u8] = b".tar";
+
+/// The one suffix that names a member holding one file.
+const GZ_SUFFIX: &[u8] = b".gz";
+
+/// What a caller's archive name says that it holds.
+///
+/// The suffix picks the whole path that a command takes: a tar, a tar of gzip members, or one gzip
+/// member that holds one file. `.tgz` is the short spelling of `.tar.gz`, and the oracle this crate
+/// is compared with reads both.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    /// `.tar`: the archive itself.
+    Tar,
+    /// `.tar.gz` or `.tgz`: a tar, then one gzip member over it.
+    TarGzipped,
+    /// `.gz`: one member over one file, with no tar inside.
+    Gzipped,
+}
+
+impl Format {
+    /// Whether a tar is what this archive holds, so that `list` has something to show.
+    pub fn is_tar_bearing(&self) -> bool {
+        match self {
+            Format::Gzipped => false,
+            _ => true,
+        }
+    }
+
+    /// Whether the archive's bytes are one gzip member over what it holds.
+    pub fn is_gzipped(&self) -> bool {
+        match self {
+            Format::Tar => false,
+            _ => true,
+        }
+    }
+}
+
+/// A caller's path: whether it starts at the root, and its components.
+pub struct Parts {
+    /// Whether the path starts at `/`.
+    pub absolute: bool,
+    /// The components, in order, with none empty and none `.` or `..`.
+    pub components: Vec<Vec<u8>>,
+}
+
+impl Parts {
+    /// The path's last component, which is its name inside its parent.
+    pub fn leaf(&self) -> &[u8] {
+        &self.components[self.components.len() - 1]
+    }
+
+    /// The components above the last one.
+    pub fn parents(&self) -> &[Vec<u8>] {
+        &self.components[..self.components.len() - 1]
+    }
+}
+
+/// Whether two byte strings hold the same bytes.
+fn same(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut at = 0;
+    while at < left.len() {
+        if left[at] != right[at] {
+            return false;
+        }
+        at += 1;
+    }
+    true
+}
+
+/// A caller's path split into its components.
+///
+/// An absolute path starts at the root; a relative one starts at the working directory, and may
+/// begin with `./`. An empty component, from two slashes in a row or the slash at a path's end,
+/// names nothing and is skipped. A `.` or a `..` is [`Usage::BadName`]: this subset opens names as
+/// it reads them, and refuses to read a name twice.
+pub fn parse(path: &[u8]) -> Result<Parts, Failure> {
+    if path.len() == 0 || path.len() > MAX_PATH_BYTES {
+        return Err(Failure::Usage(Usage::BadName));
+    }
+    // A relative path may start with `./`, which names the same thing: the working directory. Any
+    // other `.` or `..` is still refused, so a path never walks.
+    let mut path = path;
+    while path.len() > 2 && path[0] == b'.' && path[1] == b'/' {
+        path = &path[2..];
+    }
+    let absolute = path[0] == b'/';
+    let mut components: Vec<Vec<u8>> = Vec::new();
+    let start = if absolute { 1 } else { 0 };
+    let mut at = start;
+    let mut from = start;
+    while at <= path.len() {
+        if at == path.len() || path[at] == b'/' {
+            let part = &path[from..at];
+            // An empty component names nothing, so two slashes in a row, and the slash at the end of
+            // a path, are the one separator that Linux takes and this parser skips.
+            if part.len() == 0 {
+                from = at + 1;
+                at += 1;
+                continue;
+            }
+            if part.len() == 1 && part[0] == b'.' {
+                return Err(Failure::Usage(Usage::BadName));
+            }
+            if part.len() == 2 && part[0] == b'.' && part[1] == b'.' {
+                return Err(Failure::Usage(Usage::BadName));
+            }
+            let mut index = 0;
+            while index < part.len() {
+                if part[index] == 0 {
+                    return Err(Failure::Usage(Usage::BadName));
+                }
+                index += 1;
+            }
+            components.push(part.to_vec());
+            if components.len() > MAX_PATH_COMPONENTS {
+                return Err(Failure::Usage(Usage::BadName));
+            }
+            from = at + 1;
+        }
+        at += 1;
+    }
+    if components.len() == 0 {
+        return Err(Failure::Usage(Usage::BadName));
+    }
+    Ok(Parts {
+        absolute,
+        components,
+    })
+}
+
+/// Opens the directory that `parts` starts at: the root, or the working directory.
+#[unconfined]
+pub fn open_base(parts: &Parts) -> io::Result<File> {
+    files::open_dir(files::AT_FDCWD, if parts.absolute { ROOT } else { HERE })
+}
+
+/// Opens the directory that `components` name below `base`, and keeps the deepest one open.
+///
+/// The answer is `None` when there are no components, which leaves `base` as the directory. Each
+/// step is one name inside an open directory and refuses a link, so no step can move under the
+/// walk.
+#[unconfined]
+pub fn walk(base: u32, components: &[Vec<u8>]) -> io::Result<Option<File>> {
+    let mut current = base;
+    let mut held: Option<File> = None;
+    let mut at = 0;
+    while at < components.len() {
+        let Some(name) = Terminated::new(components[at].as_slice()) else {
+            return Err(io::Error::from_raw_os_error(files::EINVAL));
+        };
+        let Some(string) = name.as_linux() else {
+            return Err(io::Error::from_raw_os_error(files::EINVAL));
+        };
+        let opened = files::open_dir(current, string)?;
+        current = files::descriptor_of(&opened);
+        held = Some(opened);
+        at += 1;
+    }
+    Ok(held)
+}
+
+/// Opens the directory that `parts` names, keeping it open.
+#[unconfined]
+pub fn open_dir(parts: &Parts) -> Result<File, Failure> {
+    let base = open_base(parts)?;
+    let base_number = files::descriptor_of(&base);
+    match walk(base_number, &parts.components)? {
+        Some(dir) => Ok(dir),
+        None => Ok(base),
+    }
+}
+
+/// Opens the parent directory of `path`, and answers it with the leaf's name.
+///
+/// The parent is the anchor that a creation or a rename needs: every later step names one entry
+/// inside this open directory, so the caller's path cannot be redirected between the check and the
+/// call. The parent has to be there already.
+#[unconfined]
+pub fn resolve_parent(path: &[u8]) -> Result<(File, Vec<u8>), Failure> {
+    let parts = parse(path)?;
+    let base = open_base(&parts)?;
+    let base_number = files::descriptor_of(&base);
+    let leaf = parts.leaf().to_vec();
+    match walk(base_number, parts.parents())? {
+        Some(dir) => Ok((dir, leaf)),
+        None => Ok((base, leaf)),
+    }
+}
+
+/// The absolute text of `parts`, with the working directory in front of a relative path.
+///
+/// Nothing is resolved: a symbolic link in the working directory stays in the text, which is why
+/// this is only used to ask whether one name lies inside another, where the caller's own spelling
+/// is the one that matters.
+#[unconfined]
+pub fn absolute(parts: &Parts) -> Result<Vec<u8>, Failure> {
+    let mut out: Vec<u8> = Vec::new();
+    if parts.absolute {
+        out.push(b'/');
+    } else {
+        let working = env::current_dir()?;
+        let bytes = working.into_os_string().into_vec();
+        let mut at = 0;
+        while at < bytes.len() {
+            out.push(bytes[at]);
+            at += 1;
+        }
+        if out.len() == 0 || out[out.len() - 1] != b'/' {
+            out.push(b'/');
+        }
+    }
+    let mut index = 0;
+    while index < parts.components.len() {
+        if index != 0 {
+            out.push(b'/');
+        }
+        out.extend_from_slice(&parts.components[index]);
+        index += 1;
+    }
+    Ok(out)
+}
+
+/// The absolute text of a caller's path, or `None` when it cannot be spelled.
+#[unconfined]
+pub fn absolute_of(path: &[u8]) -> Option<Vec<u8>> {
+    let Ok(parts) = parse(path) else {
+        return None;
+    };
+    match absolute(&parts) {
+        Ok(text) => Some(text),
+        Err(_) => None,
+    }
+}
+
+/// Reads the whole archive that `path` names, and refuses one over the raw limit.
+///
+/// This is [`read_regular`] with the raw limit and the two refusals that an archive read has: a
+/// name that is not a regular file is [`Data::UnsupportedSource`], and a file over `limits.raw` is
+/// [`Data::RawTooLarge`]. A compressed input is bounded by the same number, since that is what its
+/// bytes are before anything is decoded.
+#[unconfined]
+pub fn read_file(path: &[u8], limits: &Limits) -> Result<Vec<u8>, Failure> {
+    read_regular(path, limits.raw, Data::RawTooLarge, Data::UnsupportedSource)
+}
+
+/// Reads the whole file that `path` names into one buffer of at most `cap` bytes.
+///
+/// The name is checked before it is opened: `fstatat` with `AT_SYMLINK_NOFOLLOW` says what stands
+/// there, so a link, a pipe or a device is refused without an open, as `not_regular`. The open then
+/// carries `O_NOFOLLOW | O_NONBLOCK`, so nothing takes the name's place in between and nothing
+/// waits for a writer, and the descriptor's own kind and length are checked again before the first
+/// read. The reads are bounded by `cap`, which answers `over` when it is reached, and at the end the
+/// length that was read has to be the length that was measured: a file that grew or shrank under the
+/// read is [`Data::SourceChanged`], which the quiescent-source assumption makes a bug rather than a
+/// race this tries to follow.
+#[unconfined]
+pub fn read_regular(
+    path: &[u8],
+    cap: usize,
+    over: Data,
+    not_regular: Data,
+) -> Result<Vec<u8>, Failure> {
+    let (parent, leaf) = resolve_parent(path)?;
+    let number = files::descriptor_of(&parent);
+    let measured = files::status_at_named(number, &leaf)?;
+    if measured.kind != files::KIND_REGULAR {
+        return Err(Failure::Data(not_regular));
+    }
+    if measured.size > cap {
+        return Err(Failure::Data(over));
+    }
+    let mut file = files::open_file_named(number, &leaf)?;
+    let status = files::status_of_file(files::descriptor_of(&file))?;
+    if status.kind != files::KIND_REGULAR {
+        return Err(Failure::Data(not_regular));
+    }
+    if status.size > cap {
+        return Err(Failure::Data(over));
+    }
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut buffer = [0u8; READ_BYTES];
+    loop {
+        let count = match file.read(&mut buffer) {
+            Ok(count) => count,
+            // A read the kernel refuses is the kernel's answer, not a property of the file's
+            // contents, so it stays [`Failure::Io`] and the status is 1 either way.
+            Err(error) => return Err(Failure::Io(error)),
+        };
+        if count == 0 {
+            if bytes.len() != status.size {
+                return Err(Failure::Data(Data::SourceChanged));
+            }
+            return Ok(bytes);
+        }
+        if bytes.len() + count > cap {
+            return Err(Failure::Data(over));
+        }
+        bytes.extend_from_slice(&buffer[..count]);
+    }
+}
+
+/// Whether `name` ends in `suffix`, and holds something before it.
+///
+/// Nothing is a suffix of itself: `.tar` alone names no archive, so it is refused rather than read.
+fn ends_with(name: &[u8], suffix: &[u8]) -> bool {
+    name.len() > suffix.len() && same(&name[name.len() - suffix.len()..], suffix)
+}
+
+/// The format that `name`'s suffix names, or `None` for a name this subset does not take.
+///
+/// The longest suffix is asked first, so `.tar.gz` wins over `.gz`, which is also its tail.
+pub fn format_of(name: &[u8]) -> Option<Format> {
+    if ends_with(name, TAR_GZ_SUFFIX) || ends_with(name, TGZ_SUFFIX) {
+        return Some(Format::TarGzipped);
+    }
+    if ends_with(name, TAR_SUFFIX) {
+        return Some(Format::Tar);
+    }
+    if ends_with(name, GZ_SUFFIX) {
+        return Some(Format::Gzipped);
+    }
+    None
+}
+
+/// The name inside the destination that a `.gz` member's bytes land under.
+///
+/// The name comes from the archive's own operand and never from the member: RFC 1952 lets a header
+/// carry an `FNAME`, and a header's name is a claim about a file that a caller did not name, so
+/// this crate ignores it. The basename stays and the suffix goes, which is what the oracle does for
+/// `thing.gz` -> `thing`; a path above the basename goes too, so `dir/thing.gz` holds `thing` and a
+/// colon in `dir` is never a colon in the name that lands. The strip is unconditional, so a
+/// basename that is only the suffix answers an empty name, and `..gz` and `...gz` answer `.` and
+/// `..`: those are the names that the extraction's own policy refuses, and it is the caller's job
+/// to ask it -- [`member_name_of`] is that call.
+fn member_name(name: &[u8]) -> Vec<u8> {
+    let mut base = name;
+    let mut at = name.len();
+    while at > 0 {
+        at -= 1;
+        if name[at] == b'/' {
+            base = &name[at + 1..];
+            break;
+        }
+    }
+    if base.len() >= GZ_SUFFIX.len() && same(&base[base.len() - GZ_SUFFIX.len()..], GZ_SUFFIX) {
+        return base[..base.len() - GZ_SUFFIX.len()].to_vec();
+    }
+    base.to_vec()
+}
+
+/// The name that a `.gz` member's file lands under, checked before anything is staged.
+///
+/// This is `member_name` put through the one canonical path policy that an extraction uses,
+/// [`crate::tar::check_path`], as a file: a name that policy refuses makes no output and no staging
+/// name, and the packed member never carries a destination that this subset would not read back.
+/// The derivation takes the basename and the suffix, so the name is one component and holds no
+/// separator.
+pub fn member_name_of(path: &[u8], limits: &Limits) -> Result<Vec<u8>, Failure> {
+    let name = member_name(path);
+    check_path(&name, KIND_FILE, limits)?;
+    Ok(name)
+}

@@ -1,0 +1,25 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Gcd use gcd
+from std.Path use ◌≡◌
+from Rattle.fend.crate.given use number-gcd-given
+
+-- What the loop of `gcd` keeps of the pair that it started with.
+--
+-- The first half is the contract's other claim: a pair that is not `(0, 0)` never becomes one, so
+-- the divisor that the loop answers is nonzero whenever an argument was. `x % y` is below `y` while
+-- `y` is above zero, which is the measure.
+--
+-- The second half is the whole of the value: at every turn the pair is a pair with the same greatest
+-- common divisor as the arguments, so the answer `x` is that divisor, and the parts of a value are
+-- divided by the gcd of the parts that were given. Only `gcd x y ≡ gcd y (x % y)` is needed to keep
+-- it, and `gcd-zero` to read it at the end, both in `proofs/Lib.antt`.
+abbrev pub number-gcd {𝓁} : number-gcd-given {𝓁, _}
+number-gcd = record {
+  loop-y = λ now.
+      (((now.x ≡ 0) × (now.y ≡ 0)) → ((now.a ≡ 0) × (now.b ≡ 0)))
+      × (gcd now.x now.y ≡ gcd now.a now.b);
+  loop-y-measure = λ now. now.y;
+}

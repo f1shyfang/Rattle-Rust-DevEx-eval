@@ -1,0 +1,79 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use zero, ℕ, ◌%◌, ◌/◌, ◌<◌
+from native.Gcd use
+    Coprime-div-gcd, dvd-gcd, gcd, gcd-dvd_left, gcd-dvd_right
+from native.Nat use div-mul_cancel, dvd_antisymm, dvd-mod_iff, pos_of_ne-zero
+from Rattle.fend.crate.needs use
+    number-gcd-loop-y-preserved-goal,
+    number-gcd-returns-goal,
+    number-impl-Num-from_parts-returns-clause-unnamed-4-goal,
+    number-impl-Num-from_parts-returns-clause-unnamed-5-goal
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+-- ## Euclid's algorithm, as a number
+--
+-- The loop in `number.rt` walks `x, y` to `y, x % y`, so it answers the gcd of its arguments only if
+-- that step keeps the gcd. It does: the two gcds divide each other, `gcd b (a % b)` because
+-- `dvd-mod_iff` turns its divisor of `a % b` into a divisor of `a`, and `gcd a b` because the same
+-- lemma turns its divisor of `a` into one of `a % b`. `dvd_antisymm` closes the mutual divisibility.
+--
+-- Nothing here needs `b` above zero, which is why the loop needs no hypothesis for this half of its
+-- invariant. What `b > 0` buys is that the step is smaller, and that is the measure, not the value.
+pub gcd-step : (a b : ℕ) → gcd a b ≡ gcd b (a % b)
+gcd-step a b =
+    sym (dvd_antisymm
+      (dvd-gcd (gcd b (a % b)) a b
+        ((dvd-mod_iff (gcd b (a % b)) (gcd-dvd_left b (a % b))).0
+          (gcd-dvd_right b (a % b)))
+        (gcd-dvd_left b (a % b)))
+      (dvd-gcd (gcd a b) b (a % b)
+        (gcd-dvd_right a b)
+        ((dvd-mod_iff (gcd a b) (gcd-dvd_right a b)).1 (gcd-dvd_left a b))))
+
+-- At the end of the walk the second part is zero, and the gcd of a pair with zero is the other part:
+-- `euclid` stops there. That is what reads the invariant as the loop's answer.
+pub gcd-zero : (a : ℕ) → gcd a zero ≡ a
+unfolding gcd
+gcd-zero a = refl
+
+-- ## The goals of `number.rt`
+--
+-- The first half of the loop's invariant is settled from the loop's own test: a state whose `y` is
+-- zero never enters the loop. The second half is `gcd-step`, which needs `next.result ≡ x % y` to
+-- read in terms of the state that the loop steps to.
+
+pub number-gcd-loop-y-preserved {𝓁} : number-gcd-loop-y-preserved-goal {𝓁}
+number-gcd-loop-y-preserved known =
+    (λ both. absurd (known.loop-y-test.is both.0),
+      ap (λ t. gcd known.loop-y.y t) known.next.is
+        ∙ sym (gcd-step known.loop-y.x known.loop-y.y)
+        ∙ known.loop-y.invariant.1)
+
+pub number-gcd-returns {𝓁} : number-gcd-returns-goal {𝓁}
+number-gcd-returns known =
+    sym (gcd-zero known.loop-y.x)
+      ∙ ap (λ t. gcd known.loop-y.x t) (sym known.loop-y-test.is)
+      ∙ known.loop-y.invariant.1
+
+-- The parts of a value are coprime: `from_parts` divides both of them by `gcd`, and
+-- `Coprime-div-gcd` says that what is left of each has no common factor above one. The hypotheses
+-- are the facts of the branch that answers: the divisor that `gcd` answered is the gcd of the
+-- arguments, `m` and `d` are the parts over it, and the denominator is not zero.
+pub number-impl-Num-from_parts-returns-clause-unnamed-4 {𝓁} :
+    number-impl-Num-from_parts-returns-clause-unnamed-4-goal {𝓁}
+number-impl-Num-from_parts-returns-clause-unnamed-4 known =
+    grind only (Coprime-div-gcd, pos_of_ne-zero, known.gcd-g.ensures.value, known.m.is, known.d.is,
+      known.if-den-eq0.is)
+
+-- Reduction keeps the value: dividing both parts by the same `g` gives a fraction of the same ratio,
+-- `m * den ≡ mag * d`, which is `m * g * den ≡ mag * d * g` read through `div-mul_cancel` twice.
+-- `gcd-dvd_left` and `gcd-dvd_right` are what say that `g` divides the parts at all.
+pub number-impl-Num-from_parts-returns-clause-unnamed-5 {𝓁} :
+    number-impl-Num-from_parts-returns-clause-unnamed-5-goal {𝓁}
+number-impl-Num-from_parts-returns-clause-unnamed-5 known =
+    grind only (div-mul_cancel, gcd-dvd_left, gcd-dvd_right, known.gcd-g.ensures.value,
+      known.m.is, known.d.is)

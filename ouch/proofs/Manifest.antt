@@ -1,0 +1,33 @@
+-- What an ordered manifest's abstraction proves: serializing each entry and decoding it back returns
+-- the same path, the same kind and the same payload bytes, in the same order, for any list of
+-- entries; and for an admitted manifest, the same holds, so the admission predicate of the input is
+-- the admission predicate of what a reader gets back.
+--
+-- The statement is about `specs/Manifest.antt`'s model only. `encode` puts the three fields in the
+-- shape a header's writer and reader share and `decode` takes them out again; neither is
+-- `src/tar.rt`, whose header syntax, whose cursor arithmetic (`specs/Tar.antt`) and whose refusals
+-- are separate. What this theorem rules out is a modeled manifest losing an entry, reordering two of
+-- them, or exchanging a directory for a file or a payload for another.
+
+from Prim.Native.Nat use zero
+from Rattle.ouch.specs.Manifest use
+    Admitted, Entry, SameEntry, SameList, decode, decode_entry, encode, encode_entry
+from std.List use List, [], ◌∷◌
+from std.Path use refl
+
+-- One entry survives the two halves: the fields come back exactly as they went in.
+pub entry_round_trip : (entry : Entry) → SameEntry (decode_entry (encode_entry entry)) entry
+entry_round_trip entry = ((refl, refl), refl)
+
+-- A whole manifest survives them, in its own order: the first entry comes back first, the rest
+-- after it, and the list ends where it ended.
+pub round_trip : (entries : List Entry) → SameList (decode (encode entries)) entries
+round_trip [] = refl
+round_trip (entry ∷ rest) = (entry_round_trip entry, round_trip rest)
+
+-- The same statement for an admitted manifest. The admission predicate is the input's own -- the
+-- paths are canonical and no path repeats -- and the entries that come back are those entries, so
+-- the list that a reader decodes is the list that the policy admitted.
+pub admitted_round_trip :
+    (entries : List Entry) → Admitted entries → SameList (decode (encode entries)) entries
+admitted_round_trip entries admitted = round_trip entries

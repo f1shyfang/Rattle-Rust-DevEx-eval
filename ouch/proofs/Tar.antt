@@ -1,0 +1,97 @@
+-- What the tar layout's model proves: the padding stays below one block, a payload lies inside the
+-- span its header starts, the cursor after each header is where the next one begins, and a
+-- manifest's explicit headers are written and read at the same offsets.
+--
+-- `padded` in `src/tar.rt` is linked to the `padded_length` model in `specs/Tar.antt`.
+-- `payload_start` in `src/tar.rt` is linked to the `header_end` model in `specs/Tar.antt`.
+-- `next_header` in `src/tar.rt` is linked to the `next_header` model in `specs/Tar.antt`.
+-- `with_prefix` in `src/tar.rt` is linked to the `joined_path` model in `specs/Tar.antt`.
+-- These four contracts connect the proof's cursor arithmetic to the implementation, each one pairing a `src/tar.rt` function with its `specs/Tar.antt` model.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.ouch.specs.Tar use
+    archive_span, block, canonical_path, header_end, header_offsets, joined_path, next_header,
+    path_separator, padded_length, padding_length, padding_of, payload_end
+from native.List use length, length-append
+from native.Nat use mod-lt, zero-lt-suc
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- The padded length is at least the payload's own length.
+pub padded_length_is_at_least : (size : ℕ) → size ≤ padded_length size
+padded_length_is_at_least size = omega
+
+-- The zeros that pad a payload are fewer than one block, whatever the payload's length: the last
+-- block is the only one that is padded.
+pub padding_below_a_block : (at size : ℕ) → padding_length at size < block
+padding_below_a_block at size =
+    omega (mod-lt (block - size % block) (zero-lt-suc 511))
+
+-- A payload lies inside the span that its header starts, so a reader never steps over a header.
+pub payload_inside_its_span : (at size : ℕ) → payload_end at size ≤ next_header at size
+payload_inside_its_span at size = omega
+
+-- The model's cursor after an entry is the payload and then its padding.
+pub next_header_is_payload_then_padding :
+    (at size : ℕ) → next_header at size ≡ payload_end at size + padding_length at size
+next_header_is_payload_then_padding at size = omega
+
+-- A span composes: the archive of two manifest parts is the second part's span taken from where the
+-- first part left the cursor. Reading a serialized manifest in two pieces therefore resumes at
+-- exactly the offset the writer stopped at, which is what a reader does with `next_header`.
+pub archive_span-splits :
+    (sizes more : List ℕ) (at : ℕ) →
+    archive_span (sizes ++ more) at ≡ archive_span more (archive_span sizes at)
+archive_span-splits [] more at = refl
+archive_span-splits (size ∷ rest) more at =
+    archive_span-splits rest more (next_header at size)
+
+-- The walk that a manifest's serialization makes: the first explicit header is at `at`, each later
+-- one is where `next_header` leaves the one before it, and the archive ends at the span.
+abbrev pub Walk : List ℕ → ℕ → List ℕ → ℕ → Type 0
+Walk [] at [] end = (at ≡ end)
+Walk [] at (offset ∷ offsets) end = (zero ≡ zero)
+Walk (size ∷ rest) at [] end = (zero ≡ zero)
+Walk (size ∷ rest) at (offset ∷ offsets) end =
+    (offset ≡ at) × Walk rest (next_header at size) offsets end
+
+-- The admitted manifest's round trip, at the cursor: the offsets the writer computes are exactly
+-- the positions the reader resumes at, and the last one leaves the cursor at the archive's span. A
+-- manifest that admits a list of payload sizes therefore serializes to an archive whose headers
+-- sit where the reader expects them, for any list of sizes. The admission policy itself (canonical
+-- paths, one header per path, the entry count) is the manifest's own check and lies outside this
+-- model.
+pub the_walk :
+    (sizes : List ℕ) (at : ℕ) →
+    Walk sizes at (header_offsets sizes at) (archive_span sizes at)
+the_walk [] at = refl
+the_walk (size ∷ rest) at = (refl, the_walk rest (next_header at size))
+
+-- The `prefix/name` join adds one separator and no other byte, so a component can only be too long
+-- by its own bytes and never by the slash that the policy adds between two of them.
+pub joined_path-counts :
+    (prefix name : List ℕ) → length (joined_path prefix name) ≡ length prefix + 1 + length name
+joined_path-counts [] name = omega
+joined_path-counts (x ∷ xs) name =
+    ap suc (joined_path-counts xs name) ∙ omega
+
+-- The zeros that a writer adds from `used` bytes are exactly the difference between that length
+-- rounded up and the length itself, which is `padding_length` at the same point. This is the fact
+-- behind the writer's own call: `append_padding` and `append_block` use `padding_from`, and
+-- `next_header` skips what it adds.
+pub padding_of_is_the_gap : (size : ℕ) → padding_of size ≡ padded_length size - size
+padding_of_is_the_gap size = refl
+
+-- A canonical path never starts with a separator: the first byte has to be a component's, so an
+-- empty first component is not admitted. That is `canonical_from`'s `expect` state read once, and
+-- what `check_path`'s refusal of a leading slash is.
+pub canonical_path-refuses-a-leading-separator :
+    (rest : List ℕ) → canonical_path (path_separator ∷ rest) → (true ≡ false)
+canonical_path-refuses-a-leading-separator rest admitted = admitted.0
+
+-- Two separators together name an empty component, which the policy refuses: after a separator the
+-- next byte must be a component's, so a path with `//` in it is not admitted either.
+pub canonical_path-refuses-an-empty-component :
+    (rest : List ℕ) → canonical_path (path_separator ∷ path_separator ∷ rest) → (true ≡ false)
+canonical_path-refuses-an-empty-component rest admitted = admitted.0

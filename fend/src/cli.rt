@@ -1,0 +1,585 @@
+#![dialect(Rust)]
+
+//! The command line: arguments, sources and the one result that is printed.
+//!
+//! The shape follows the Rust fend's own `cli/src/args.rs`, so that the differential test can compare
+//! status, standard output and standard error byte for byte:
+//!
+//! * a positional argument is always expression text: it is joined to the group of positionals with
+//!   single spaces, and blank positionals are skipped. A file is read only when `-f`/`--file` names
+//!   it, so a positional that happens to name an existing file is still an expression;
+//! * `-e`/`--eval` and `-f`/`--file` take the next argument whatever it looks like, flushing the
+//!   positional group first, so the sources are evaluated in the order they were written;
+//! * help (`help`, `-h`, `--help`) and version (`-v`, `-V`, `--version`) are flags that win over
+//!   evaluation before any source is read, so `--help -f absent` prints help rather than the missing
+//!   file's error. That is one of the documented boundaries against the oracle, which loads every
+//!   file first;
+//! * with no source at all, standard input is read as one whole source. An empty or whitespace-only
+//!   source has no result, which is success with no standard output;
+//! * every source is evaluated in a fresh, stateless context, and evaluation stops at the first
+//!   error. Only the last source's result is printed, followed by one LF. A failure prints nothing
+//!   on standard output and writes `Error: <message>` and one LF on standard error, with status 1.
+//!
+//! Sources are read with bounded storage: at most [`lexer::MAX_SOURCE`] bytes are kept, which is the
+//! lexer's own source cap, and one more byte is enough to know that a source is too long. The
+//! positional group is capped while it is collected, so joining many arguments cannot grow a source
+//! past that bound; a group that would exceed it becomes one too-long source, and its evaluation
+//! answers `expression too long`.
+//!
+//! Arguments are read through `env::try_args`, so an argument that is not UTF-8 is the typed
+//! `Error: an argument is not valid UTF-8` rather than an abort inside the argument iterator. File
+//! contents and standard input are validated the same way, as `stream did not contain valid UTF-8`.
+//!
+//! `-f` files are not read while the arguments are scanned: a file source remembers its name, and the
+//! read happens when its turn comes in the ordered loop, so `-e '1/0' -f absent` reports the division
+//! by zero, as a sequential batch that stops at the first error requires. The oracle instead reads
+//! every file up front and reports the missing file there; `README.md` records that boundary. The
+//! sources themselves are evaluated in encounter order, with no state kept between them, and
+//! evaluation stops at the first failure.
+//!
+//! This module is in the Rust dialect: it does no proofs, and the differential test holds its
+//! behaviour against the pinned oracle. `README.md` lists the parts of the oracle's command line
+//! that are not implemented, such as the REPL, config files, exchange rates and the `version`
+//! expression.
+
+use crate::eval::{self, EvalError};
+use crate::format;
+use crate::lexer;
+use crate::number::NumError;
+use crate::parser::{self, ParseError, ParseFailure};
+use crate::units::{Dimension, Display, UnitError};
+use std::env;
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::string::String;
+use std::vec::Vec;
+
+/// The size of the buffer that a source is read through, so that reading itself is bounded.
+const CHUNK: usize = 4096;
+
+/// The version that this rewrite reports, the version of the pinned oracle.
+const VERSION: &str = "1.5.9";
+
+/// One source, in the order that the arguments wrote it.
+enum Source {
+    /// Source text: an explicit expression or standard input.
+    Text(String),
+    /// A file named by `-f`, whose contents are read when its turn comes.
+    File(String),
+    /// A source that is longer than [`lexer::MAX_SOURCE`], kept as a source so that the error comes
+    /// when it is evaluated, not while the arguments are read.
+    TooLong,
+}
+
+/// Why a source could not be read.
+enum LoadError {
+    /// The operating system refused a read.
+    Io(io::Error),
+    /// The source is longer than [`lexer::MAX_SOURCE`].
+    TooLong,
+    /// The bytes are not UTF-8.
+    InvalidUtf8,
+}
+
+/// Runs the command line and answers the process status: 0 for success, 1 for a failure.
+#[unconfined]
+pub fn run() -> u8 {
+    match execute() {
+        Ok(()) => 0,
+        Err(message) => {
+            report(message.as_slice());
+            1
+        }
+    }
+}
+
+/// Reads the arguments, then evaluates every source in order and prints the last result or the first
+/// error.
+#[unconfined]
+fn execute() -> Result<(), Vec<u8>> {
+    let mut print_help = false;
+    let mut print_version = false;
+    let mut before_double_dash = true;
+    let mut sources: Vec<Source> = Vec::new();
+    let mut group = String::new();
+    let mut group_too_long = false;
+    let mut arguments = match env::try_args() {
+        Ok(arguments) => arguments,
+        Err(_) => return Err(text(b"an argument is not valid UTF-8")),
+    };
+    // The first argument is the program's own name.
+    arguments.next();
+    while let Some(argument) = arguments.next() {
+        if before_double_dash {
+            if same(argument.as_str(), "help")
+                || same(argument.as_str(), "--help")
+                || same(argument.as_str(), "-h")
+            {
+                print_help = true;
+                continue;
+            }
+            // `version` is not a flag: the oracle reads it as an expression, and this grammar has no
+            // such identifier. Only these spellings are the version flag.
+            if same(argument.as_str(), "--version")
+                || same(argument.as_str(), "-v")
+                || same(argument.as_str(), "-V")
+            {
+                print_version = true;
+                continue;
+            }
+            if same(argument.as_str(), "-f") || same(argument.as_str(), "--file") {
+                let name = match arguments.next() {
+                    Some(name) => name,
+                    None => return Err(text(b"expected a filename")),
+                };
+                flush(&mut group, &mut group_too_long, &mut sources);
+                sources.push(Source::File(name));
+                continue;
+            }
+            if same(argument.as_str(), "-e") || same(argument.as_str(), "--eval") {
+                let expression = match arguments.next() {
+                    Some(expression) => expression,
+                    None => return Err(text(b"expected an expression")),
+                };
+                flush(&mut group, &mut group_too_long, &mut sources);
+                sources.push(Source::Text(expression));
+                continue;
+            }
+            if same(argument.as_str(), "--") {
+                before_double_dash = false;
+                continue;
+            }
+        }
+        if !blank(argument.as_str()) {
+            // Every positional is expression text, including one that happens to name a file in the
+            // current directory. Joining is capped while it happens, so the group can never grow
+            // past the lexer's own source bound; a group that would exceed it becomes one too-long
+            // source.
+            if group_too_long {
+                continue;
+            }
+            let word = argument.as_str();
+            let separator = if group.is_empty() { 0 } else { 1 };
+            if group.len() + separator + word.len() > lexer::MAX_SOURCE {
+                group_too_long = true;
+                group.clear();
+                continue;
+            }
+            if separator == 1 {
+                group.push(' ');
+            }
+            group.push_str(word);
+        }
+    }
+    flush(&mut group, &mut group_too_long, &mut sources);
+    if print_help {
+        return help();
+    }
+    if print_version {
+        emit(VERSION.as_bytes())?;
+        emit(b"\n")?;
+        return Ok(());
+    }
+    if sources.is_empty() {
+        sources.push(Source::Text(read_stdin()?));
+    }
+    evaluate(&sources)
+}
+
+/// Pushes the positional group as one source, or a too-long source when its joined text would have
+/// exceeded the lexer's cap.
+fn flush(group: &mut String, too_long: &mut bool, sources: &mut Vec<Source>) {
+    if *too_long {
+        sources.push(Source::TooLong);
+        *too_long = false;
+        group.clear();
+        return;
+    }
+    if !group.is_empty() {
+        sources.push(Source::Text(group.clone()));
+        group.clear();
+    }
+}
+
+/// Reads a file named by `-f`, answering its text or the message for a failure.
+///
+/// The read happens when the source's turn comes, not while the arguments are scanned. The
+/// operating system's sentence, the invalid-UTF-8 refusal and this rewrite's own `expression too
+/// long` are the three possible failures.
+#[unconfined]
+fn read_file(name: &str) -> Result<String, Vec<u8>> {
+    let mut file = match File::open(name) {
+        Ok(file) => file,
+        Err(error) => return Err(error_text(error)),
+    };
+    match read_bounded(&mut file) {
+        Ok(text) => Ok(text),
+        Err(LoadError::Io(error)) => Err(error_text(error)),
+        Err(LoadError::TooLong) => Err(text(b"expression too long")),
+        Err(LoadError::InvalidUtf8) => Err(text(b"stream did not contain valid UTF-8")),
+    }
+}
+
+/// Reads standard input as one whole source, with the same cap as a file.
+#[unconfined]
+fn read_stdin() -> Result<String, Vec<u8>> {
+    let mut input = io::stdin();
+    match read_bounded(&mut input) {
+        Ok(text) => Ok(text),
+        Err(LoadError::Io(error)) => Err(error_text(error)),
+        Err(LoadError::TooLong) => Err(text(b"expression too long")),
+        Err(LoadError::InvalidUtf8) => Err(text(b"stream did not contain valid UTF-8")),
+    }
+}
+
+/// Reads at most [`lexer::MAX_SOURCE`] bytes and validates them as UTF-8.
+fn read_bounded<R: Read>(reader: &mut R) -> Result<String, LoadError> {
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut buffer = [0u8; CHUNK];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => {
+                let chunk = buffer.split_at(count).0;
+                if bytes.len() + chunk.len() > lexer::MAX_SOURCE {
+                    return Err(LoadError::TooLong);
+                }
+                bytes.extend_from_slice(chunk);
+            }
+            Err(error) => return Err(LoadError::Io(error)),
+        }
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok(text),
+        Err(_) => Err(LoadError::InvalidUtf8),
+    }
+}
+
+/// Evaluates every source in order, prints the last result, and stops at the first failure.
+#[unconfined]
+fn evaluate(sources: &[Source]) -> Result<(), Vec<u8>> {
+    let mut last: Vec<u8> = Vec::new();
+    let mut index = 0usize;
+    while index < sources.len() {
+        let text = evaluate_source(&sources[index])?;
+        if index + 1 == sources.len() {
+            last = text;
+        }
+        index += 1;
+    }
+    if !last.is_empty() {
+        emit(last.as_slice())?;
+        emit(b"\n")?;
+    }
+    Ok(())
+}
+
+/// Evaluates one source: its result text, or an empty text when there is no result.
+///
+/// A file source is read here, so an earlier source's failure is reported before a later file's read
+/// error.
+#[unconfined]
+fn evaluate_source(source: &Source) -> Result<Vec<u8>, Vec<u8>> {
+    match source {
+        Source::TooLong => Err(text(b"expression too long")),
+        Source::Text(text) => evaluate_text(text.as_str()),
+        Source::File(name) => {
+            let contents = read_file(name.as_str())?;
+            evaluate_text(contents.as_str())
+        }
+    }
+}
+
+/// Parses, evaluates and formats one piece of source text.
+fn evaluate_text(text: &str) -> Result<Vec<u8>, Vec<u8>> {
+    let bytes = text.as_bytes();
+    let parsed = match parser::parse(bytes) {
+        Ok(parsed) => parsed,
+        Err(failure) => return parse_failure(failure, bytes),
+    };
+    match eval::eval(&parsed.nodes) {
+        Ok(evaluated) => match format::quantity_text_with(&evaluated.value, evaluated.fraction) {
+            Ok(text) => Ok(text),
+            Err(error) => Err(unit_failure(error)),
+        },
+        Err(error) => eval_failure(error),
+    }
+}
+
+/// The message for a parser refusal, or an empty result for a source with no expression.
+fn parse_failure(failure: ParseFailure, source: &[u8]) -> Result<Vec<u8>, Vec<u8>> {
+    match failure.error {
+        ParseError::EmptyExpression => Ok(Vec::new()),
+        ParseError::UnknownUnit => {
+            let mut message = text(b"unknown identifier '");
+            message.extend_from_slice(lexer::span_text(source, failure.span));
+            message.extend_from_slice(b"'");
+            Err(message)
+        }
+        ParseError::SourceTooLong => Err(text(b"expression too long")),
+        ParseError::TooManyTokens
+        | ParseError::PrefixChainTooLong
+        | ParseError::PowerChainTooLong
+        | ParseError::TooManyNodes => Err(text(b"expression too complex")),
+        ParseError::NestingTooDeep => Err(text(b"expression nested too deeply")),
+        ParseError::NumberOutOfRange => Err(text(b"number out of range")),
+        // Non-ASCII text, a control character, a malformed literal, an unbalanced parenthesis and a
+        // conversion target that does not parse are all `unexpected input found` here. The oracle
+        // has a different sentence for some of them; `README.md` records that boundary.
+        _ => Err(text(b"unexpected input found")),
+    }
+}
+
+/// The message for an evaluator refusal, or an empty result for an expression with no value.
+fn eval_failure(error: EvalError) -> Result<Vec<u8>, Vec<u8>> {
+    match error {
+        EvalError::EmptyExpression => Ok(Vec::new()),
+        EvalError::Unit(inner) => Err(unit_failure(inner)),
+        EvalError::Incompatible { from, from_dims, to, to_dims } => {
+            Err(incompatible_failure(from, from_dims, to, to_dims))
+        }
+        EvalError::NonIntegerExponent => Err(text(b"non-integer exponent")),
+        EvalError::ExponentTooLarge => Err(text(b"exponent out of range")),
+        EvalError::DimensionedExponent => Err(text(b"exponent has a unit")),
+        EvalError::LeftoverValues | EvalError::StackUnderflow => {
+            Err(text(b"unexpected input found"))
+        }
+    }
+}
+
+/// The message for a unit refusal.
+fn unit_failure(error: UnitError) -> Vec<u8> {
+    match error {
+        UnitError::Numeric(inner) => number_failure(inner),
+        UnitError::DimensionOutOfRange | UnitError::ExponentOutOfRange => {
+            text(b"unit exponent out of range")
+        }
+        UnitError::IncompatibleUnits => text(b"cannot convert between incompatible units"),
+        UnitError::DimensionMismatch => text(b"unit does not fit the value"),
+    }
+}
+
+/// The message for a numeric refusal.
+fn number_failure(error: NumError) -> Vec<u8> {
+    match error {
+        NumError::ZeroDenominator | NumError::ZeroBaseNegativePower => text(b"division by zero"),
+        NumError::ZeroToTheZeroPower => text(b"zero to the power of zero is undefined"),
+        NumError::OutOfRange => text(b"number out of range"),
+        NumError::ExponentTooLarge => text(b"exponent out of range"),
+        NumError::EmptyLiteral | NumError::BadLiteral => text(b"invalid number"),
+    }
+}
+
+/// The oracle's sentence for two values whose units do not match.
+///
+/// `1 m + 1 s` names the right operand first, because that is the one that cannot be converted,
+/// then the left operand's display; `1 cm + 1 s` says `meter` for the long units of both, since a
+/// display's long units are the dimension's base names, not its own spelling.
+fn incompatible_failure(
+    from: Display,
+    from_dims: Dimension,
+    to: Display,
+    to_dims: Dimension,
+) -> Vec<u8> {
+    let mut message = text(b"cannot convert from ");
+    message.extend_from_slice(format::display_text(&from, from_dims, true).as_slice());
+    message.extend_from_slice(b" to ");
+    message.extend_from_slice(format::display_text(&to, to_dims, true).as_slice());
+    message.extend_from_slice(b": units '");
+    message.extend_from_slice(format::dimension_text(from_dims).as_slice());
+    message.extend_from_slice(b"' and '");
+    message.extend_from_slice(format::dimension_text(to_dims).as_slice());
+    message.extend_from_slice(b"' are incompatible");
+    message
+}
+
+/// The text of a read error, which is the operating system's own sentence and number.
+fn error_text(error: io::Error) -> Vec<u8> {
+    let text = format!("{}", error);
+    text.into_bytes()
+}
+
+/// Appends the help text, which names this host's config, history and cache paths.
+///
+/// The oracle derives them from `FEND_CONFIG_DIR`, `FEND_STATE_DIR` and `FEND_CACHE_DIR`, then from
+/// the XDG variables and `HOME`. No directory is created, and nothing is read from one.
+#[unconfined]
+fn help() -> Result<(), Vec<u8>> {
+    emit(b"For more information on how to use fend, please take a look at the manual:\n")?;
+    emit(b"https://printfn.github.io/fend/documentation/\n")?;
+    emit(b"\nVersion: ")?;
+    emit(VERSION.as_bytes())?;
+    emit(b"\n")?;
+    match config_file() {
+        Some(path) => {
+            emit(b"Config file: ")?;
+            emit(path.as_bytes())?;
+            emit(b"\n")?;
+        }
+        None => emit(b"Failed to get config file location\n")?,
+    }
+    match history_file() {
+        Some(path) => {
+            emit(b"History file: ")?;
+            emit(path.as_bytes())?;
+            emit(b"\n")?;
+        }
+        None => emit(b"Failed to get history file location\n")?,
+    }
+    match cache_directory() {
+        Some(path) => {
+            emit(b"Cache directory: ")?;
+            emit(path.as_bytes())?;
+            emit(b"\n")?;
+        }
+        None => emit(b"Failed to get cache directory location\n")?,
+    }
+    Ok(())
+}
+
+/// The config file path that the help text names.
+fn config_file() -> Option<String> {
+    if let Some(directory) = environment("FEND_CONFIG_DIR") {
+        return Some(join(directory.as_str(), "config.toml"));
+    }
+    if let Some(directory) = environment("XDG_CONFIG_HOME") {
+        return Some(join(join(directory.as_str(), "fend").as_str(), "config.toml"));
+    }
+    match environment("HOME") {
+        Some(home) => Some(join(
+            join(join(home.as_str(), ".config").as_str(), "fend").as_str(),
+            "config.toml",
+        )),
+        None => None,
+    }
+}
+
+/// The history file path that the help text names.
+fn history_file() -> Option<String> {
+    match state_directory() {
+        Some(directory) => Some(join(directory.as_str(), "history")),
+        None => None,
+    }
+}
+
+/// The state directory, from `FEND_STATE_DIR`, `XDG_STATE_HOME` or `HOME`.
+fn state_directory() -> Option<String> {
+    if let Some(directory) = environment("FEND_STATE_DIR") {
+        return Some(directory);
+    }
+    if let Some(directory) = environment("XDG_STATE_HOME") {
+        return Some(join(directory.as_str(), "fend"));
+    }
+    match environment("HOME") {
+        Some(home) => Some(join(join(home.as_str(), ".local").as_str(), "state/fend")),
+        None => None,
+    }
+}
+
+/// The cache directory, from `FEND_CACHE_DIR`, `XDG_CACHE_HOME` or `HOME`.
+fn cache_directory() -> Option<String> {
+    if let Some(directory) = environment("FEND_CACHE_DIR") {
+        return Some(directory);
+    }
+    if let Some(directory) = environment("XDG_CACHE_HOME") {
+        return Some(join(directory.as_str(), "fend"));
+    }
+    match environment("HOME") {
+        Some(home) => Some(join(join(home.as_str(), ".cache").as_str(), "fend")),
+        None => None,
+    }
+}
+
+/// The value of an environment variable, when it is set to valid UTF-8.
+fn environment(name: &str) -> Option<String> {
+    match env::var(name) {
+        Ok(value) => Some(value),
+        Err(_) => None,
+    }
+}
+
+/// Joins one path component with a slash, unless the base already ends in one.
+fn join(base: &str, child: &str) -> String {
+    let mut path = String::new();
+    path.push_str(base);
+    if !base.ends_with("/") {
+        path.push('/');
+    }
+    path.push_str(child);
+    path
+}
+
+/// Whether a positional is empty or only whitespace, which the oracle skips.
+///
+/// The bytes are the ones the lexer treats as whitespace. A Unicode space is not blank here, and
+/// the oracle's `trim` would treat it as blank; that is one of the documented boundaries.
+fn blank(word: &str) -> bool {
+    let bytes = word.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte != b' '
+            && byte != b'\t'
+            && byte != b'\n'
+            && byte != b'\r'
+            && byte != 0x0b
+            && byte != 0x0c
+        {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+/// Whether two words are the same bytes, without asking a comparison's laws.
+fn same(word: &str, expected: &str) -> bool {
+    let left = word.as_bytes();
+    let right = expected.as_bytes();
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut index = 0usize;
+    while index < left.len() {
+        if left[index] != right[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+/// A message's bytes.
+fn text(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(bytes);
+    out
+}
+
+/// Writes bytes to standard output and flushes it, answering the operating system's failure.
+///
+/// A failed write or flush is the caller's error, so the command line reports it as
+/// `Error: <the operating system's sentence>` and exits with status 1 instead of claiming a result
+/// that never reached the stream. Writing to `/dev/full` is the deterministic example: the write
+/// fails with `No space left on device (os error 28)`.
+#[unconfined]
+fn emit(bytes: &[u8]) -> Result<(), Vec<u8>> {
+    let mut out = io::stdout();
+    match out.write_all(bytes) {
+        Ok(()) => {}
+        Err(error) => return Err(error_text(error)),
+    }
+    match out.flush() {
+        Ok(()) => Ok(()),
+        Err(error) => Err(error_text(error)),
+    }
+}
+
+/// Writes `Error: <message>` and one LF to standard error, ignoring a write that fails.
+#[unconfined]
+fn report(message: &[u8]) {
+    let mut err = io::stderr();
+    let _ = err.write_all(b"Error: ");
+    let _ = err.write_all(message);
+    let _ = err.write_all(b"\n");
+}

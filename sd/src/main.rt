@@ -1,0 +1,1448 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+//! `sd`: a streamlined find and replace.
+//!
+//! This file is the command line, the input loop and the file work. It is in the dialect, so its
+//! overflow and index checks abort rather than leave goals, and it may do IO anywhere. The matcher
+//! is `replace`, which is plain Rattle with contracts and proofs.
+//!
+//! Without `-F`, the pattern is a regular expression in the subset `src/regex` describes, and the
+//! replacement may name captures with `$1`, `${1}`, `$name` and `${name}`; `-f`/`--flags` carries
+//! its flags. `-F`/`--fixed-strings` and `-s`/`--string-mode` make both arguments literal bytes
+//! again, and then `-f` is refused. A pattern or a replacement this build will not run is refused
+//! here, before any path is read, so no file is touched by a run that cannot work.
+//!
+//! Bytes leave as they are finished: a line at a time on standard input and in a preview, and a
+//! line at a time into a sibling temporary file for a rewrite in place. Only `--across` holds a
+//! whole input, because its pattern may cross a line boundary.
+
+mod help;
+mod regex;
+mod replace;
+
+#[cfg(test)]
+mod tests;
+
+use std::env;
+use std::ffi::OsString;
+use std::fs::{self, AsPath, File, OpenOptions, Permissions};
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+use std::process;
+use std::string::String;
+use std::vec::Vec;
+
+const EXIT_OK: u8 = 0;
+const EXIT_FAILURE: u8 = 1;
+const EXIT_USAGE: u8 = 2;
+
+/// How many sibling names a temporary file tries before giving up.
+const TEMP_ATTEMPTS: usize = 64;
+
+/// How much of an input is read at a time.
+const BUFFER_SIZE: usize = 8192;
+
+/// The required arguments, as an error's usage line shows them.
+const REQUIRED_TAIL: &str = " <FIND> <REPLACE_WITH> [FILES]...\n\n";
+
+/// The same with every option, for an error that is about an argument's form.
+const OPTIONS_TAIL: &str = " [OPTIONS] <FIND> <REPLACE_WITH> [FILES]...\n\n";
+
+const TRY_HELP: &str = "For more information, try '--help'.\n";
+
+// ---- The settings that the arguments give
+
+struct Settings {
+    /// The literal find, in fixed-string mode.
+    find: Vec<u8>,
+    /// The literal replacement, in fixed-string mode.
+    replace: Vec<u8>,
+    paths: Vec<Vec<u8>>,
+    preview: bool,
+    across: bool,
+    limit: usize,
+    /// The compiled pattern, in regular expression mode.
+    program: Option<regex::Program>,
+    /// The replacement read into the pieces a match expands, in regular expression mode.
+    template: regex::Template,
+}
+
+/// What the arguments asked for, or what they already said instead.
+enum Outcome {
+    Run(Settings),
+    Help,
+    LongHelp,
+    Version,
+    Exit(u8),
+}
+
+/// How an error's usage line names the arguments, which is how the pinned command line does it.
+enum Usage {
+    /// `[OPTIONS]`, for an error about which arguments may be used.
+    Options,
+    /// The options given so far, in the order they were given, then the required ones.
+    Given,
+    /// No usage line at all.
+    None,
+}
+
+/// Where replaced bytes go. Both arms write in one place, so the rules about bytes leaving as they
+/// are finished are stated once.
+enum Sink<'a> {
+    /// The standard output, a write at a time, with nothing held back.
+    Out,
+    /// A file being filled, before it is renamed over its source.
+    Into(&'a mut File),
+}
+
+impl<'a> Sink<'a> {
+    fn put(&mut self, bytes: &[u8]) -> io::Result<()> {
+        match self {
+            Sink::Out => io::write_all(1, bytes),
+            Sink::Into(file) => file.write_all(bytes),
+        }
+    }
+}
+
+/// What a run stopped for: an input that failed, or a limit of the regular expression engine.
+enum Stop {
+    Input(io::Error),
+    Limit(u8),
+}
+
+fn stopped(error: io::Error) -> Stop {
+    Stop::Input(error)
+}
+
+fn main() -> u8 {
+    let mut raw: Vec<Vec<u8>> = Vec::new();
+    let mut inputs = env::args_os();
+    while let Some(argument) = inputs.next() {
+        raw.push(argument.into_vec());
+    }
+    let Some(first) = raw.first() else {
+        return EXIT_USAGE;
+    };
+    let program = basename(first.as_slice());
+    match parse(&raw, &program) {
+        Outcome::Run(settings) => run(&settings),
+        Outcome::Help => help(&program, false),
+        Outcome::LongHelp => help(&program, true),
+        Outcome::Version => version(),
+        Outcome::Exit(code) => code,
+    }
+}
+
+/// The name that usage lines show: what follows the last `/`.
+fn basename(path: &[u8]) -> Vec<u8> {
+    let mut start = 0;
+    let mut k = 0;
+    while k < path.len() {
+        if path[k] == b'/' {
+            start = k + 1;
+        }
+        k += 1;
+    }
+    let mut name: Vec<u8> = Vec::new();
+    name.extend_from_slice(&path[start..]);
+    name
+}
+
+// ---- Reading the arguments
+
+fn parse(arguments: &Vec<Vec<u8>>, program: &[u8]) -> Outcome {
+    let mut preview = false;
+    let mut fixed = false;
+    let mut across = false;
+    let mut limit: usize = 0;
+    let mut limit_given = false;
+    let mut flags_given = false;
+    let mut flags: Vec<u8> = Vec::new();
+    let mut positionals: Vec<Vec<u8>> = Vec::new();
+    // The options seen so far, in the order they were given, spelled as a usage line spells them.
+    let mut used: Vec<Vec<u8>> = Vec::new();
+    let mut terminated = false;
+    let mut index = 1usize;
+    while index < arguments.len() {
+        let argument = arguments[index].clone();
+        index += 1;
+        if terminated || argument.len() < 2 || argument[0] != b'-' {
+            positionals.push(argument);
+            continue;
+        }
+        if argument[1] == b'-' {
+            let option = &argument[2..];
+            if option.len() == 0 {
+                terminated = true;
+                continue;
+            }
+            let (name, inline) = option_value(option);
+            if is(name, "preview") || is(name, "fixed-strings") || is(name, "string-mode") || is(name, "across") {
+                let spelled = if is(name, "preview") {
+                    &b"--preview"[..]
+                } else if is(name, "across") {
+                    &b"--across"[..]
+                } else {
+                    &b"--fixed-strings"[..]
+                };
+                push_used(&mut used, spelled);
+                if let Some(value) = inline {
+                    return Outcome::Exit(unexpected_value(program, spelled, value, &used));
+                }
+                if is(name, "preview") {
+                    if preview {
+                        return Outcome::Exit(duplicate(program, "--preview"));
+                    }
+                    preview = true;
+                } else if is(name, "across") {
+                    if across {
+                        return Outcome::Exit(duplicate(program, "--across"));
+                    }
+                    across = true;
+                } else {
+                    if fixed {
+                        return Outcome::Exit(duplicate(program, "--fixed-strings"));
+                    }
+                    fixed = true;
+                }
+            } else if is(name, "help") || is(name, "version") {
+                let spelled = if is(name, "help") { &b"--help"[..] } else { &b"--version"[..] };
+                push_used(&mut used, spelled);
+                if let Some(value) = inline {
+                    return Outcome::Exit(unexpected_value(program, spelled, value, &used));
+                }
+                return if is(name, "help") { Outcome::LongHelp } else { Outcome::Version };
+            } else if is(name, "max-replacements") || is(name, "flags") {
+                let (spelled, duplicate_name) = if is(name, "max-replacements") {
+                    (&b"--max-replacements <LIMIT>"[..], "--max-replacements <LIMIT>")
+                } else {
+                    (&b"--flags <FLAGS>"[..], "--flags <FLAGS>")
+                };
+                let named = if is(name, "max-replacements") { limit_given } else { flags_given };
+                if named {
+                    return Outcome::Exit(duplicate(program, duplicate_name));
+                }
+                push_used(&mut used, spelled);
+                let value = match inline {
+                    Some(bytes) => bytes.to_vec(),
+                    None => match value_at(arguments, &mut index, program, duplicate_name) {
+                        Ok(bytes) => bytes,
+                        Err(outcome) => return outcome,
+                    },
+                };
+                if is(name, "max-replacements") {
+                    limit_given = true;
+                    match decimal_value(&value) {
+                        Digits::Number(number) => limit = number,
+                        Digits::Empty => return Outcome::Exit(invalid_value(program, &value, EMPTY_NUMBER)),
+                        Digits::Invalid => return Outcome::Exit(invalid_value(program, &value, INVALID_DIGIT)),
+                        Digits::TooLarge => return Outcome::Exit(invalid_value(program, &value, TOO_LARGE)),
+                    }
+                } else {
+                    flags_given = true;
+                    flags = value;
+                }
+            } else {
+                return Outcome::Exit(unexpected(program, &argument));
+            }
+            continue;
+        }
+        // A cluster of short options, and a value may come last in it.
+        let mut k = 1usize;
+        while k < argument.len() {
+            let letter = argument[k];
+            k += 1;
+            match letter {
+                b'p' | b'F' | b's' | b'A' => {
+                    let spelled = if letter == b'p' {
+                        &b"--preview"[..]
+                    } else if letter == b'A' {
+                        &b"--across"[..]
+                    } else {
+                        &b"--fixed-strings"[..]
+                    };
+                    push_used(&mut used, spelled);
+                    if letter == b'p' {
+                        if preview {
+                            return Outcome::Exit(duplicate(program, "--preview"));
+                        }
+                        preview = true;
+                    } else if letter == b'A' {
+                        if across {
+                            return Outcome::Exit(duplicate(program, "--across"));
+                        }
+                        across = true;
+                    } else {
+                        if fixed {
+                            return Outcome::Exit(duplicate(program, "--fixed-strings"));
+                        }
+                        fixed = true;
+                    }
+                }
+                b'h' => return Outcome::Help,
+                b'V' => return Outcome::Version,
+                b'n' | b'f' => {
+                    let (spelled, name) = if letter == b'n' {
+                        (&b"--max-replacements <LIMIT>"[..], "--max-replacements <LIMIT>")
+                    } else {
+                        (&b"--flags <FLAGS>"[..], "--flags <FLAGS>")
+                    };
+                    let named = if letter == b'n' { limit_given } else { flags_given };
+                    if named {
+                        return Outcome::Exit(duplicate(program, name));
+                    }
+                    push_used(&mut used, spelled);
+                    let value = if k < argument.len() {
+                        // `-n=2` and `-n2` are the same value.
+                        let start = if argument[k] == b'=' { k + 1 } else { k };
+                        let text = argument[start..].to_vec();
+                        k = argument.len();
+                        text
+                    } else {
+                        match value_at(arguments, &mut index, program, name) {
+                            Ok(bytes) => bytes,
+                            Err(outcome) => return outcome,
+                        }
+                    };
+                    if letter == b'n' {
+                        limit_given = true;
+                        match decimal_value(&value) {
+                            Digits::Number(number) => limit = number,
+                            Digits::Empty => return Outcome::Exit(invalid_value(program, &value, EMPTY_NUMBER)),
+                            Digits::Invalid => return Outcome::Exit(invalid_value(program, &value, INVALID_DIGIT)),
+                            Digits::TooLarge => return Outcome::Exit(invalid_value(program, &value, TOO_LARGE)),
+                        }
+                    } else {
+                        flags_given = true;
+                        flags = value;
+                    }
+                }
+                b'=' => {
+                    // A short option takes no value, and the pinned command line reports the `=` as
+                    // the argument it did not expect.
+                    return Outcome::Exit(unexpected(program, &b"-="[..]));
+                }
+                _ => {
+                    let mut shown: Vec<u8> = Vec::new();
+                    shown.push(b'-');
+                    shown.push(letter);
+                    return Outcome::Exit(unexpected(program, &shown));
+                }
+            }
+        }
+    }
+    if positionals.len() < 2 {
+        return Outcome::Exit(missing(program, positionals.len(), &used));
+    }
+    let find = positionals[0].clone();
+    let replace = positionals[1].clone();
+    if !utf8(&find) || !utf8(&replace) {
+        return Outcome::Exit(invalid_utf8(program));
+    }
+    let mut paths: Vec<Vec<u8>> = Vec::new();
+    let mut k = 2usize;
+    while k < positionals.len() {
+        paths.push(positionals[k].clone());
+        k += 1;
+    }
+    // A pattern is not a literal string unless the caller says so. Everything the engine cannot
+    // run is refused here, before a path is resolved, so a refused pattern leaves every file
+    // alone, and the order -- replacement, then pattern -- is the pinned engine's.
+    if fixed {
+        if flags_given {
+            return Outcome::Exit(unsupported_flags());
+        }
+        return Outcome::Run(Settings {
+            find,
+            replace,
+            paths,
+            preview,
+            across,
+            limit,
+            program: None,
+            template: regex::empty_template(),
+        });
+    }
+    if replace.len() > regex::MAX_TEMPLATE {
+        return Outcome::Exit(limit_failure(regex::LIMIT_TEMPLATE));
+    }
+    if let Err(ambiguous) = regex::validate_template(&replace) {
+        return Outcome::Exit(ambiguous_replacement(&replace, &ambiguous));
+    }
+    let text = match regex::unescape_template(&replace) {
+        Ok(text) => text,
+        Err(bad) => return Outcome::Exit(bad_escape(&replace, &bad)),
+    };
+    let program = match regex::compile(&find, &flags) {
+        Ok(program) => program,
+        Err(problem) => {
+            if problem.kind == regex::PKind::FlagUnsupported {
+                return Outcome::Exit(unsupported_flag(&flags, &problem));
+            }
+            return Outcome::Exit(regex_error(&find, &problem));
+        }
+    };
+    Outcome::Run(Settings {
+        find: Vec::new(),
+        replace: Vec::new(),
+        paths,
+        preview,
+        across,
+        limit,
+        template: regex::tokenize_template(&program, text),
+        program: Some(program),
+    })
+}
+
+/// The name and the inline value of a long option, as in `--max-replacements=3`.
+fn option_value(option: &[u8]) -> (&[u8], Option<&[u8]>) {
+    let mut k = 0;
+    while k < option.len() {
+        if option[k] == b'=' {
+            return (&option[..k], Some(&option[k + 1..]));
+        }
+        k += 1;
+    }
+    (option, None)
+}
+
+/// Whether a long option's name is this one.
+fn is(name: &[u8], text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if name.len() != bytes.len() {
+        return false;
+    }
+    let mut k = 0;
+    while k < name.len() {
+        if name[k] != bytes[k] {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+fn push_used(used: &mut Vec<Vec<u8>>, spelled: &[u8]) {
+    used.push(spelled.to_vec());
+}
+
+/// The next argument, as an option's value. One that looks like an option is not a value, and the
+/// pinned command line reports it as the argument it did not expect.
+fn value_at(arguments: &Vec<Vec<u8>>, index: &mut usize, program: &[u8], name: &str) -> Result<Vec<u8>, Outcome> {
+    if *index >= arguments.len() {
+        return Err(Outcome::Exit(value_required(program, name)));
+    }
+    let candidate = arguments[*index].clone();
+    if candidate.len() == 1 && candidate[0] == b'-' {
+        // A single dash is a path, and a path is a value.
+        *index += 1;
+        return Ok(candidate);
+    }
+    if candidate.len() > 0 && candidate[0] == b'-' {
+        // `--` ends the options rather than answering for one, and anything else is a flag.
+        if candidate.len() == 2 && candidate[1] == b'-' {
+            return Err(Outcome::Exit(value_required(program, name)));
+        }
+        return Err(Outcome::Exit(unexpected(program, &candidate)));
+    }
+    *index += 1;
+    Ok(candidate)
+}
+
+/// What a count looks like, which is what the pinned command line's parser says about it.
+enum Digits {
+    Number(usize),
+    Empty,
+    Invalid,
+    TooLarge,
+}
+
+const EMPTY_NUMBER: &str = "cannot parse integer from empty string";
+const INVALID_DIGIT: &str = "invalid digit found in string";
+const TOO_LARGE: &str = "number too large to fit in target type";
+
+/// A count of replacements: digits, and the `+` that the standard parser accepts before them.
+/// `0` means no limit.
+fn decimal_value(text: &[u8]) -> Digits {
+    if text.len() == 0 {
+        return Digits::Empty;
+    }
+    let mut k = 0;
+    if text[0] == b'+' {
+        k = 1;
+        if text.len() == 1 {
+            return Digits::Invalid;
+        }
+    }
+    let mut value = 0usize;
+    while k < text.len() {
+        let byte = text[k];
+        if byte < b'0' || byte > b'9' {
+            return Digits::Invalid;
+        }
+        let digit = (byte - b'0') as usize;
+        let Some(scaled) = value.checked_mul(10) else { return Digits::TooLarge; };
+        let Some(next) = scaled.checked_add(digit) else { return Digits::TooLarge; };
+        value = next;
+        k += 1;
+    }
+    Digits::Number(value)
+}
+
+fn utf8(bytes: &[u8]) -> bool {
+    match String::from_utf8(bytes.to_vec()) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+// ---- What the arguments said instead
+
+fn usage_error(program: &[u8], body: &[u8], usage: Usage, used: &Vec<Vec<u8>>) -> u8 {
+    let mut message: Vec<u8> = Vec::new();
+    message.extend_from_slice(b"error: ");
+    message.extend_from_slice(body);
+    message.extend_from_slice(b"\n\n");
+    match usage {
+        Usage::Options => {
+            message.extend_from_slice(b"Usage: ");
+            message.extend_from_slice(program);
+            message.extend_from_slice(OPTIONS_TAIL.as_bytes());
+        }
+        Usage::Given => {
+            message.extend_from_slice(b"Usage: ");
+            message.extend_from_slice(program);
+            let mut k = 0;
+            while k < used.len() {
+                message.push(b' ');
+                message.extend_from_slice(&used[k]);
+                k += 1;
+            }
+            message.extend_from_slice(REQUIRED_TAIL.as_bytes());
+        }
+        Usage::None => {}
+    }
+    message.extend_from_slice(TRY_HELP.as_bytes());
+    let _ = write_bytes(2, &message);
+    EXIT_USAGE
+}
+
+fn missing(program: &[u8], provided: usize, used: &Vec<Vec<u8>>) -> u8 {
+    let mut body: Vec<u8> = Vec::new();
+    body.extend_from_slice(b"the following required arguments were not provided:");
+    if provided < 1 {
+        body.extend_from_slice(b"\n  <FIND>");
+    }
+    body.extend_from_slice(b"\n  <REPLACE_WITH>");
+    usage_error(program, &body, Usage::Given, used)
+}
+
+fn unexpected(program: &[u8], argument: &[u8]) -> u8 {
+    let mut body: Vec<u8> = Vec::new();
+    body.extend_from_slice(b"unexpected argument '");
+    body.extend_from_slice(argument);
+    body.extend_from_slice(b"' found\n\n  tip: to pass '");
+    body.extend_from_slice(argument);
+    body.extend_from_slice(b"' as a value, use '-- ");
+    body.extend_from_slice(argument);
+    body.extend_from_slice(b"'");
+    usage_error(program, &body, Usage::Options, &Vec::new())
+}
+
+fn unexpected_value(program: &[u8], spelled: &[u8], value: &[u8], used: &Vec<Vec<u8>>) -> u8 {
+    let mut body: Vec<u8> = Vec::new();
+    body.extend_from_slice(b"unexpected value '");
+    body.extend_from_slice(value);
+    body.extend_from_slice(b"' for '");
+    body.extend_from_slice(spelled);
+    body.extend_from_slice(b"' found; no more were expected");
+    usage_error(program, &body, Usage::Given, used)
+}
+
+fn duplicate(program: &[u8], name: &str) -> u8 {
+    let mut body: Vec<u8> = Vec::new();
+    body.extend_from_slice(b"the argument '");
+    body.extend_from_slice(name.as_bytes());
+    body.extend_from_slice(b"' cannot be used multiple times");
+    usage_error(program, &body, Usage::Options, &Vec::new())
+}
+
+fn value_required(program: &[u8], name: &str) -> u8 {
+    let mut body: Vec<u8> = Vec::new();
+    body.extend_from_slice(b"a value is required for '");
+    body.extend_from_slice(name.as_bytes());
+    body.extend_from_slice(b"' but none was supplied");
+    usage_error(program, &body, Usage::None, &Vec::new())
+}
+
+fn invalid_value(program: &[u8], value: &[u8], why: &str) -> u8 {
+    let mut body: Vec<u8> = Vec::new();
+    body.extend_from_slice(b"invalid value '");
+    body.extend_from_slice(value);
+    body.extend_from_slice(b"' for '--max-replacements <LIMIT>': ");
+    body.extend_from_slice(why.as_bytes());
+    usage_error(program, &body, Usage::None, &Vec::new())
+}
+
+fn invalid_utf8(program: &[u8]) -> u8 {
+    let body = b"invalid UTF-8 was detected in one or more arguments";
+    usage_error(program, body, Usage::Options, &Vec::new())
+}
+
+fn unsupported_flags() -> u8 {
+    let _ = write_bytes(
+        2,
+        b"error: this build of sd does not run -f/--flags with -F/--fixed-strings: a literal find has no flags\n",
+    );
+    EXIT_FAILURE
+}
+
+/// A flag this build does not run. Only `c`, `e`, `m` and `s` mean anything here.
+fn unsupported_flag(flags: &[u8], problem: &regex::Problem) -> u8 {
+    let mut message: Vec<u8> = Vec::new();
+    message.extend_from_slice(b"error: invalid regex flags `");
+    message.extend_from_slice(flags);
+    message.extend_from_slice(b"`: this build of sd runs `c`, `e`, `m` and `s` only, and byte ");
+    append_decimal(&mut message, problem.start);
+    message.extend_from_slice(b" is not one of them\n");
+    let _ = write_bytes(2, &message);
+    EXIT_FAILURE
+}
+
+/// The pinned engine's shape for a pattern it cannot read: the pattern, the carets under the span,
+/// and one line of text. A pattern that holds a line feed is laid out between two rules, one line
+/// to a row, which is what the pinned engine does with a multi-line pattern.
+fn regex_error(pattern: &[u8], problem: &regex::Problem) -> u8 {
+    let mut message: Vec<u8> = Vec::new();
+    message.extend_from_slice(b"error: invalid regex ");
+    message.extend_from_slice(&notated(pattern, problem.start, problem.end));
+    message.extend_from_slice(b"\nerror: ");
+    message.extend_from_slice(explanation(problem.kind));
+    message.push(b'\n');
+    let _ = write_bytes(2, &message);
+    EXIT_FAILURE
+}
+
+/// The pattern, with its span pointed out, in the pinned engine's layout.
+fn notated(pattern: &[u8], start: usize, end: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(b"regex parse error:\n");
+    if !contains_newline(pattern) {
+        out.extend_from_slice(b"    ");
+        out.extend_from_slice(pattern);
+        out.push(b'\n');
+        out.extend_from_slice(b"    ");
+        out.extend_from_slice(&arrows(pattern, 0, start, end));
+        return out;
+    }
+    let mut rule: Vec<u8> = Vec::new();
+    let mut k = 0;
+    while k < 79 {
+        rule.push(b'~');
+        k += 1;
+    }
+    out.extend_from_slice(&rule);
+    out.push(b'\n');
+    let mut line_start = 0;
+    let mut line_end = 0;
+    while line_start <= pattern.len() {
+        line_end = line_start;
+        while line_end < pattern.len() && pattern[line_end] != b'\n' {
+            line_end += 1;
+        }
+        out.extend_from_slice(b"    ");
+        out.extend_from_slice(&pattern[line_start..line_end]);
+        out.push(b'\n');
+        if start >= line_start && start <= line_end && start != end {
+            out.extend_from_slice(b"    ");
+            out.extend_from_slice(&arrows(pattern, line_start, start, end));
+            out.push(b'\n');
+        }
+        if line_end >= pattern.len() {
+            break;
+        }
+        line_start = line_end + 1;
+    }
+    out.extend_from_slice(&rule);
+    out.push(b'\n');
+    out
+}
+
+/// The carets under a span: one space for each character before it, and one caret for each
+/// character it covers, or one when it covers none.
+fn arrows(pattern: &[u8], line_start: usize, start: usize, end: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut at = line_start;
+    while at < start && at < pattern.len() {
+        out.push(b' ');
+        at += 1;
+    }
+    let mut width = 0;
+    let mut at = start;
+    while at < end && at < pattern.len() {
+        if pattern[at] != b'\n' {
+            width += 1;
+        }
+        at += 1;
+    }
+    if width == 0 {
+        width = 1;
+    }
+    let mut k = 0;
+    while k < width {
+        out.push(b'^');
+        k += 1;
+    }
+    out
+}
+
+fn contains_newline(bytes: &[u8]) -> bool {
+    let mut k = 0;
+    while k < bytes.len() {
+        if bytes[k] == b'\n' {
+            return true;
+        }
+        k += 1;
+    }
+    false
+}
+
+/// What a refused pattern was refused for.
+fn explanation(kind: regex::PKind) -> &'static [u8] {
+    if kind == regex::PKind::UnclosedGroup {
+        return b"unclosed group";
+    }
+    if kind == regex::PKind::UnclosedClass {
+        return b"unclosed character class";
+    }
+    if kind == regex::PKind::EscapeEnd {
+        return b"incomplete escape sequence, reached end of pattern prematurely";
+    }
+    if kind == regex::PKind::EscapeUnknown {
+        return b"unrecognized escape sequence";
+    }
+    if kind == regex::PKind::Backreference {
+        return b"backreferences are not supported";
+    }
+    if kind == regex::PKind::Lookaround {
+        return b"look-around, including look-ahead and look-behind, is not supported";
+    }
+    if kind == regex::PKind::UnopenedGroup {
+        return b"unopened group";
+    }
+    if kind == regex::PKind::ClassRange {
+        return b"invalid character class range, the start must be <= the end";
+    }
+    if kind == regex::PKind::RepeatMissing {
+        return b"repetition operator missing expression";
+    }
+    if kind == regex::PKind::CountedUnclosed {
+        return b"unclosed counted repetition";
+    }
+    if kind == regex::PKind::EscapeUnsupported {
+        return b"this build of sd runs no shorthand, property, word-boundary, hexadecimal or Unicode escape; write the bytes it stands for";
+    }
+    if kind == regex::PKind::InlineUnsupported {
+        return b"this build of sd runs no inline group flags; pass -f/--flags instead";
+    }
+    if kind == regex::PKind::LazyUnsupported {
+        return b"this build of sd runs no lazy quantifier; a repeat is greedy";
+    }
+    if kind == regex::PKind::CountedUnsupported {
+        return b"this build of sd runs no counted repetition; write the repeats out";
+    }
+    if kind == regex::PKind::RepeatUnsupported {
+        return b"this build of sd repeats only a body that consumes and cannot match nothing";
+    }
+    if kind == regex::PKind::ClassUnsupported {
+        return b"this build of sd runs only positive ASCII classes and ranges; a negated class, a set operation, a POSIX class and a member outside ASCII are refused";
+    }
+    if kind == regex::PKind::NameUnclosed {
+        return b"unclosed capture group name";
+    }
+    if kind == regex::PKind::NameChar {
+        return b"invalid capture group character";
+    }
+    if kind == regex::PKind::CountedDecimal {
+        return b"repetition quantifier expects a valid decimal";
+    }
+    if kind == regex::PKind::NameEmpty {
+        return b"empty capture group name";
+    }
+    if kind == regex::PKind::NameInvalid {
+        return b"invalid capture group name; a name is [A-Za-z_][A-Za-z0-9_]* and at most 255 bytes";
+    }
+    if kind == regex::PKind::NameDuplicate {
+        return b"this build of sd runs no duplicate capture group name";
+    }
+    if kind == regex::PKind::TooDeep {
+        return b"this build of sd nests groups at most 32 deep";
+    }
+    if kind == regex::PKind::TooManyGroups {
+        return b"this build of sd runs at most 16 capture groups";
+    }
+    if kind == regex::PKind::TooLong {
+        return b"this build of sd runs patterns up to 4 KiB";
+    }
+    if kind == regex::PKind::TooManyInstructions {
+        return b"this build of sd runs patterns up to 512 instructions";
+    }
+    b"unrecognized flag"
+}
+
+/// A numbered reference that runs into a word: the pinned engine's own message, with the text and
+/// the carets under the reference.
+fn ambiguous_replacement(replacement: &[u8], ambiguous: &regex::Ambiguous) -> u8 {
+    let mut message: Vec<u8> = Vec::new();
+    message.extend_from_slice(b"error: The numbered capture group `$");
+    if let Some(number) = replacement.get(ambiguous.start..ambiguous.start + ambiguous.digits) {
+        message.extend_from_slice(number);
+    }
+    message.extend_from_slice(b"` in the replacement text is ambiguous.\nhint: Use curly braces to disambiguate it `${");
+    if let Some(number) = replacement.get(ambiguous.start..ambiguous.start + ambiguous.digits) {
+        message.extend_from_slice(number);
+    }
+    message.push(b'}');
+    if let Some(rest) = replacement.get(ambiguous.start + ambiguous.digits..ambiguous.end) {
+        message.extend_from_slice(rest);
+    }
+    message.extend_from_slice(b"`.\n");
+    message.extend_from_slice(&rendered(replacement));
+    message.push(b'\n');
+    let mut at = 0;
+    while at < ambiguous.start && at < replacement.len() {
+        message.push(b' ');
+        at += 1;
+    }
+    let mut width = 0;
+    let mut at = ambiguous.start;
+    while at < ambiguous.end && at < replacement.len() {
+        width += 1;
+        at += 1;
+    }
+    if width == 0 {
+        width = 1;
+    }
+    let mut k = 0;
+    while k < width {
+        message.push(b'^');
+        k += 1;
+    }
+    message.push(b'\n');
+    let _ = write_bytes(2, &message);
+    EXIT_FAILURE
+}
+
+/// The replacement as the pinned engine shows it: a line feed, a carriage return and a tab as the
+/// picture characters of the control block, so the carets line up on one row.
+fn rendered(replacement: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut k = 0;
+    while k < replacement.len() {
+        let byte = replacement[k];
+        if byte == b'\n' {
+            out.extend_from_slice("\u{240a}".as_bytes());
+        } else if byte == b'\r' {
+            out.extend_from_slice("\u{240d}".as_bytes());
+        } else if byte == b'\t' {
+            out.extend_from_slice("\u{2409}".as_bytes());
+        } else {
+            out.push(byte);
+        }
+        k += 1;
+    }
+    out
+}
+
+/// `\x` and `\u` in a replacement are refused rather than half-read.
+fn bad_escape(replacement: &[u8], bad: &regex::BadEscape) -> u8 {
+    let mut message: Vec<u8> = Vec::new();
+    message.extend_from_slice(b"error: this build of sd does not unescape `\\");
+    message.push(bad.byte);
+    message.extend_from_slice(b"` in a replacement; write the byte itself\n");
+    message.extend_from_slice(b"\n\n");
+    if let Some(shown) = replacement.get(bad.start..bad.end) {
+        message.extend_from_slice(shown);
+    }
+    message.push(b'\n');
+    let _ = write_bytes(2, &message);
+    EXIT_FAILURE
+}
+
+/// A cap of the engine, named in a sentence.
+fn limit_text(code: u8) -> &'static [u8] {
+    if code == regex::LIMIT_UNIT {
+        return b"this build of sd runs a regular expression over at most 8 MiB of input at a time; pass -p to preview, or split the input";
+    }
+    if code == regex::LIMIT_TOTAL {
+        return b"this build of sd runs a regular expression over at most 64 MiB of input in one run";
+    }
+    if code == regex::LIMIT_OUTPUT {
+        return b"this build of sd writes at most 64 MiB for one unit of a regular expression";
+    }
+    if code == regex::LIMIT_DISPATCH {
+        return b"this build of sd spends at most 64000000 instructions on one unit of a regular expression";
+    }
+    if code == regex::LIMIT_TEMPLATE {
+        return b"this build of sd runs replacements up to 16 KiB";
+    }
+    b"this build of sd stopped for a reason it cannot name"
+}
+
+fn limit_failure(code: u8) -> u8 {
+    let mut message: Vec<u8> = Vec::new();
+    message.extend_from_slice(b"error: ");
+    message.extend_from_slice(limit_text(code));
+    message.push(b'\n');
+    let _ = write_bytes(2, &message);
+    EXIT_FAILURE
+}
+
+fn help(program: &[u8], long: bool) -> u8 {
+    let mut text: Vec<u8> = Vec::new();
+    text.extend_from_slice(b"sd v1.0.0\n\nUsage: ");
+    text.extend_from_slice(program);
+    if long {
+        text.extend_from_slice(help::LONG_REST.as_bytes());
+    } else {
+        text.extend_from_slice(help::SHORT_REST.as_bytes());
+    }
+    let _ = write_bytes(1, &text);
+    EXIT_OK
+}
+
+fn version() -> u8 {
+    let _ = write_bytes(1, b"sd 1.0.0\n");
+    EXIT_OK
+}
+
+// ---- Doing the work
+
+fn run(settings: &Settings) -> u8 {
+    // How much input this run has handed to the engine, for the total cap.
+    let mut seen: usize = 0;
+    if settings.paths.len() == 0 {
+        // No path: the standard input becomes the standard output. `io::stdin()` is the handle that
+        // implements `Read`, and it fills one buffer at a time, so a finished line leaves at once.
+        let mut input = io::stdin();
+        let outcome = if settings.across {
+            whole(&mut input, settings, &mut seen)
+        } else {
+            let mut sink = Sink::Out;
+            pump(&mut input, settings, &mut sink, &mut seen)
+        };
+        return match outcome {
+            Ok(()) => EXIT_OK,
+            Err(stop) => stop_failure(&stop),
+        };
+    }
+    let Some(paths) = canonical_paths(&settings.paths) else {
+        return EXIT_FAILURE;
+    };
+    if settings.preview {
+        return preview_files(settings, &paths, &mut seen);
+    }
+    rewrite_files(settings, &paths, &mut seen)
+}
+
+/// The one place a unit is rewritten. A literal find goes through the literal matcher; a pattern
+/// goes through the engine, which also answers for the caps: the unit's size, the output's size,
+/// the dispatch budget and the run's total input.
+fn transform(settings: &Settings, unit: &[u8], seen: &mut usize, out: &mut Vec<u8>) -> u8 {
+    out.clear();
+    let Some(program) = &settings.program else {
+        let replaced = replace::replace_bytes(&settings.find, &settings.replace, settings.limit, unit);
+        out.extend_from_slice(&replaced);
+        return regex::LIMIT_NONE;
+    };
+    *seen = *seen + unit.len();
+    if *seen > regex::MAX_TOTAL {
+        return regex::LIMIT_TOTAL;
+    }
+    regex::replace_unit(program, &settings.template, settings.limit, unit, out)
+}
+
+/// Every path has to name something before any of them is read, so a bad one leaves them all
+/// alone.
+fn canonical_paths(paths: &Vec<Vec<u8>>) -> Option<Vec<PathBuf>> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    let mut k = 0;
+    while k < paths.len() {
+        let name = OsString::from_vec(paths[k].clone());
+        match fs::canonicalize(&name) {
+            Ok(canonical) => found.push(canonical),
+            Err(_) => {
+                let mut message: Vec<u8> = Vec::new();
+                message.extend_from_slice(b"error: invalid path: ");
+                message.extend_from_slice(&lossy(&paths[k]));
+                message.push(b'\n');
+                let _ = write_bytes(2, &message);
+                return None;
+            }
+        }
+        k += 1;
+    }
+    Some(found)
+}
+
+/// The cap the next unit runs into, and the limit to name when it does: a unit may hold at most
+/// `MAX_UNIT` bytes and a run at most `MAX_TOTAL` of them in all, so a read stops at the smaller of
+/// the two and says which one it was. A fixed-string run has no cap of its own, and no limit to
+/// name, so its buffers are bounded by its input alone.
+fn read_cap(capped: bool, seen: usize) -> (usize, u8) {
+    if !capped {
+        return (usize::MAX, regex::LIMIT_NONE);
+    }
+    let left = if seen >= regex::MAX_TOTAL { 0 } else { regex::MAX_TOTAL - seen };
+    if regex::MAX_UNIT <= left {
+        (regex::MAX_UNIT, regex::LIMIT_UNIT)
+    } else {
+        (left, regex::LIMIT_TOTAL)
+    }
+}
+
+/// Reads one unit whole, and never lets it grow past `cap` bytes: the check is against the buffer's
+/// length and the bytes just read, before they are added, so a unit over its cap costs a buffer of
+/// the cap's size and no more, and no unit is ever held whole and then refused. A read that would
+/// pass the cap stops with `over`, the limit it ran into.
+///
+/// A read that was interrupted is retried: only a real failure ends the loop.
+fn read_whole<R: Read>(input: &mut R, into: &mut Vec<u8>, cap: usize, over: u8) -> Result<usize, Stop> {
+    let mut buffer = [0u8; BUFFER_SIZE];
+    loop {
+        let count = match input.read(&mut buffer) {
+            Ok(count) => count,
+            Err(error) => {
+                if error.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(Stop::Input(error));
+            }
+        };
+        if count == 0 {
+            return Ok(into.len());
+        }
+        if into.len() + count > cap {
+            return Err(Stop::Limit(over));
+        }
+        into.extend_from_slice(&buffer[..count]);
+    }
+}
+
+/// A source read whole, which is what `--across` works on. The run's total is carried here, so that
+/// a run over its total is refused while the sources are read, before any of them is written.
+fn read_source(path: &PathBuf, settings: &Settings, total: &mut usize) -> Result<Vec<u8>, Stop> {
+    let mut source = File::open(path).map_err(stopped)?;
+    let mut bytes: Vec<u8> = Vec::new();
+    let (cap, over) = read_cap(settings.program.is_some(), *total);
+    read_whole(&mut source, &mut bytes, cap, over)?;
+    *total = *total + bytes.len();
+    Ok(bytes)
+}
+
+fn whole<R: Read>(input: &mut R, settings: &Settings, seen: &mut usize) -> Result<(), Stop> {
+    let mut source: Vec<u8> = Vec::new();
+    let (cap, over) = read_cap(settings.program.is_some(), *seen);
+    read_whole(input, &mut source, cap, over)?;
+    let mut out: Vec<u8> = Vec::new();
+    let limit = transform(settings, &source, seen, &mut out);
+    if limit != regex::LIMIT_NONE {
+        return Err(Stop::Limit(limit));
+    }
+    let mut sink = Sink::Out;
+    sink.put(&out).map_err(stopped)
+}
+
+/// Holds part of a line before it is rewritten. The cap a unit may hold is checked before the buffer
+/// grows, so a line over its cap is refused with the limit it ran into rather than stored.
+fn hold(pending: &mut Vec<u8>, bytes: &[u8], settings: &Settings, seen: usize) -> Result<(), Stop> {
+    let (cap, over) = read_cap(settings.program.is_some(), seen);
+    if pending.len() + bytes.len() > cap {
+        return Err(Stop::Limit(over));
+    }
+    pending.extend_from_slice(bytes);
+    Ok(())
+}
+
+/// A source a line at a time, so that output appears before the input ends. A line keeps its `LF`
+/// out of the match and its `\r` in it, and the `LF` is written back. The last line may lack one,
+/// and is still processed. The limit counts each line on its own.
+///
+/// A read that was interrupted is retried: only a real failure ends the loop.
+fn pump<R: Read>(
+    input: &mut R,
+    settings: &Settings,
+    sink: &mut Sink<'_>,
+    seen: &mut usize,
+) -> Result<(), Stop> {
+    let mut buffer = [0u8; BUFFER_SIZE];
+    let mut pending: Vec<u8> = Vec::new();
+    loop {
+        let count = match input.read(&mut buffer) {
+            Ok(count) => count,
+            Err(error) => {
+                if error.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(Stop::Input(error));
+            }
+        };
+        if count == 0 {
+            break;
+        }
+        let chunk = &buffer[..count];
+        let mut start = 0;
+        let mut k = 0;
+        while k < count {
+            if chunk[k] == b'\n' {
+                hold(&mut pending, &chunk[start..k], settings, *seen)?;
+                emit(&pending, true, settings, sink, seen)?;
+                pending.clear();
+                start = k + 1;
+            }
+            k += 1;
+        }
+        hold(&mut pending, &chunk[start..count], settings, *seen)?;
+    }
+    if pending.len() > 0 {
+        emit(&pending, false, settings, sink, seen)?;
+    }
+    Ok(())
+}
+
+fn emit(
+    line: &[u8],
+    newline: bool,
+    settings: &Settings,
+    sink: &mut Sink<'_>,
+    seen: &mut usize,
+) -> Result<(), Stop> {
+    let mut out: Vec<u8> = Vec::new();
+    let limit = transform(settings, line, seen, &mut out);
+    if limit != regex::LIMIT_NONE {
+        return Err(Stop::Limit(limit));
+    }
+    sink.put(&out).map_err(stopped)?;
+    if newline {
+        sink.put(b"\n").map_err(stopped)?;
+    }
+    Ok(())
+}
+
+fn header_for(path: &[u8]) -> Vec<u8> {
+    let mut header: Vec<u8> = Vec::new();
+    header.extend_from_slice(b"----- FILE ");
+    header.extend_from_slice(&lossy(path));
+    header.extend_from_slice(b" -----\n");
+    header
+}
+
+/// The previews write nothing until they have something to show, and a failure stops the run: the
+/// output of the files before it has already gone out and stays.
+fn preview_files(settings: &Settings, paths: &Vec<PathBuf>, seen: &mut usize) -> u8 {
+    let headers = paths.len() > 1;
+    if settings.across {
+        return preview_across(settings, paths, headers, seen);
+    }
+    let mut sink = Sink::Out;
+    let mut k = 0;
+    while k < paths.len() {
+        if headers {
+            if let Err(error) = sink.put(&header_for(&settings.paths[k])) {
+                return fail(&error);
+            }
+        }
+        let mut source = match File::open(&paths[k]) {
+            Ok(file) => file,
+            Err(error) => return fail(&error),
+        };
+        if let Err(stop) = pump(&mut source, settings, &mut sink, seen) {
+            return stop_failure(&stop);
+        }
+        k += 1;
+    }
+    EXIT_OK
+}
+
+/// `--across` reads every input before the first header, so a path that fails leaves the whole
+/// output empty rather than half of another file's.
+fn preview_across(
+    settings: &Settings,
+    paths: &Vec<PathBuf>,
+    headers: bool,
+    seen: &mut usize,
+) -> u8 {
+    let mut sources: Vec<Vec<u8>> = Vec::new();
+    let mut total = *seen;
+    let mut k = 0;
+    while k < paths.len() {
+        match read_source(&paths[k], settings, &mut total) {
+            Ok(bytes) => sources.push(bytes),
+            Err(stop) => return stop_failure(&stop),
+        }
+        k += 1;
+    }
+    let mut sink = Sink::Out;
+    let mut k = 0;
+    while k < paths.len() {
+        if headers {
+            if let Err(error) = sink.put(&header_for(&settings.paths[k])) {
+                return fail(&error);
+            }
+        }
+        let mut out: Vec<u8> = Vec::new();
+        let limit = transform(settings, &sources[k], seen, &mut out);
+        if limit != regex::LIMIT_NONE {
+            return limit_failure(limit);
+        }
+        if let Err(error) = sink.put(&out) {
+            return fail(&error);
+        }
+        k += 1;
+    }
+    EXIT_OK
+}
+
+fn rewrite_files(settings: &Settings, paths: &Vec<PathBuf>, seen: &mut usize) -> u8 {
+    let mut failures: Vec<(usize, Stop)> = Vec::new();
+    if settings.across {
+        // Every source is read before any is written, so one that cannot be read leaves them all
+        // alone, and a path that appears twice is replaced from the bytes it had when the run
+        // began.
+        let mut sources: Vec<Vec<u8>> = Vec::new();
+        let mut total = *seen;
+        let mut k = 0;
+        while k < paths.len() {
+            match read_source(&paths[k], settings, &mut total) {
+                Ok(bytes) => sources.push(bytes),
+                Err(stop) => return stop_failure(&stop),
+            }
+            k += 1;
+        }
+        let mut k = 0;
+        while k < paths.len() {
+            let mut out: Vec<u8> = Vec::new();
+            let limit = transform(settings, &sources[k], seen, &mut out);
+            if limit != regex::LIMIT_NONE {
+                failures.push((k, Stop::Limit(limit)));
+                k += 1;
+                continue;
+            }
+            if let Err(stop) = write_source(&paths[k], &out) {
+                failures.push((k, stop));
+            }
+            k += 1;
+        }
+    } else {
+        // One path at a time, so a repeated path sees what the one before it wrote. A path that
+        // cannot be opened stops the run, as the pinned command line does; a read or a write that
+        // fails after that is one failed input among the others.
+        let mut k = 0;
+        while k < paths.len() {
+            let mut source = match File::open(&paths[k]) {
+                Ok(file) => file,
+                Err(error) => return fail(&error),
+            };
+            if let Err(stop) = rewrite_line_file(&paths[k], &mut source, settings, seen) {
+                failures.push((k, stop));
+            }
+            k += 1;
+        }
+    }
+    if failures.len() == 0 {
+        return EXIT_OK;
+    }
+    report_failures(&failures, &settings.paths)
+}
+
+/// A whole file rewritten through a sibling, line by line, so the source's bytes are never held.
+fn rewrite_line_file(
+    path: &PathBuf,
+    source: &mut File,
+    settings: &Settings,
+    seen: &mut usize,
+) -> Result<(), Stop> {
+    let permissions = source.metadata().map_err(stopped)?.permissions();
+    let (temp, mut file) = open_temp(path).map_err(stopped)?;
+    let outcome = stream_into(source, &mut file, settings, seen);
+    settle(outcome, file, &temp, path, permissions)
+}
+
+/// The same for bytes that `--across` already holds.
+fn write_source(path: &PathBuf, content: &[u8]) -> Result<(), Stop> {
+    let permissions = fs::metadata(path).map_err(stopped)?.permissions();
+    let (temp, mut file) = open_temp(path).map_err(stopped)?;
+    let outcome = file.write_all(content).map_err(stopped);
+    settle(outcome, file, &temp, path, permissions)
+}
+
+fn stream_into<R: Read>(
+    source: &mut R,
+    file: &mut File,
+    settings: &Settings,
+    seen: &mut usize,
+) -> Result<(), Stop> {
+    let mut sink = Sink::Into(file);
+    pump(source, settings, &mut sink, seen)
+}
+
+/// Finishes a temporary file, and takes it away if anything went wrong, which is what a limit
+/// reached half way through a file does too. The source's mode is restored only once its bytes are
+/// written and flushed, and a `chmod` that fails does not spoil a replacement that is otherwise
+/// whole.
+fn settle(
+    outcome: Result<(), Stop>,
+    file: File,
+    temp: &PathBuf,
+    target: &PathBuf,
+    permissions: Permissions,
+) -> Result<(), Stop> {
+    let result = match outcome {
+        Ok(()) => finish(file, temp, target, permissions).map_err(stopped),
+        Err(stop) => Err(stop),
+    };
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
+/// The bytes are whole: give the sibling the source's mode through the open descriptor, best
+/// effort, then close it and put it in the source's place.
+fn finish(mut file: File, temp: &PathBuf, target: &PathBuf, permissions: Permissions) -> io::Result<()> {
+    file.flush()?;
+    let _ = file.set_permissions(permissions);
+    match file.close() {
+        Ok(_) => {}
+        Err(error) => return Err(error),
+    }
+    fs::rename(temp, target)
+}
+
+/// A sibling created with `O_EXCL` at `0600`, in the source's own directory. The exclusive create
+/// is what keeps two runs off one name: the second fails rather than filling a file the first is
+/// still writing. The mode is narrower than most files' while the bytes are in flight, but it does
+/// not keep the user who runs this program out, since that user owns the file.
+fn open_temp(target: &PathBuf) -> io::Result<(PathBuf, File)> {
+    let mut attempt = 0;
+    while attempt < TEMP_ATTEMPTS {
+        let candidate = sibling_temp(target, attempt);
+        match open_new(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(error) => {
+                if error.kind() != ErrorKind::AlreadyExists {
+                    return Err(error);
+                }
+                attempt += 1;
+            }
+        }
+    }
+    Err(io::Error::from(ErrorKind::AlreadyExists))
+}
+
+/// `O_EXCL` is what makes this safe: a name that is taken fails, and the next attempt follows.
+fn open_new(path: &PathBuf) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true).mode(0o600);
+    options.open(path)
+}
+
+/// A name beside the source, in its own directory, so that the rename stays within one file system.
+/// The process number keeps two runs apart; the attempt keeps this run's own names apart.
+fn sibling_temp(target: &PathBuf, attempt: usize) -> PathBuf {
+    let bytes = target.to_path();
+    let mut cut = 0;
+    let mut k = 0;
+    while k < bytes.len() {
+        if bytes[k] == b'/' {
+            cut = k + 1;
+        }
+        k += 1;
+    }
+    let mut name: Vec<u8> = Vec::new();
+    name.extend_from_slice(&bytes[..cut]);
+    name.extend_from_slice(b".sd-tmp-");
+    append_decimal(&mut name, process::id() as usize);
+    name.push(b'-');
+    append_decimal(&mut name, attempt);
+    let mut path = PathBuf::new();
+    path.push(OsString::from_vec(name));
+    path
+}
+
+fn append_decimal(into: &mut Vec<u8>, mut value: usize) {
+    let mut digits: Vec<u8> = Vec::new();
+    if value == 0 {
+        into.push(b'0');
+        return;
+    }
+    while value > 0 {
+        digits.push(b'0' + (value % 10) as u8);
+        value /= 10;
+    }
+    let mut k = digits.len();
+    while k > 0 {
+        k -= 1;
+        into.push(digits[k]);
+    }
+}
+
+fn report_failures(failures: &Vec<(usize, Stop)>, paths: &Vec<Vec<u8>>) -> u8 {
+    let mut message: Vec<u8> = Vec::new();
+    message.extend_from_slice(b"error: Failed processing some inputs\n");
+    let mut k = 0;
+    while k < failures.len() {
+        let (index, stop) = &failures[k];
+        message.extend_from_slice(b"    ");
+        message.extend_from_slice(&lossy(&paths[*index]));
+        message.extend_from_slice(b": ");
+        message.extend_from_slice(&stop_text(stop));
+        message.push(b'\n');
+        k += 1;
+    }
+    message.push(b'\n');
+    let _ = write_bytes(2, &message);
+    EXIT_FAILURE
+}
+
+/// What a stop says, without its `error: ` prefix.
+fn stop_text(stop: &Stop) -> Vec<u8> {
+    match stop {
+        Stop::Input(error) => error_message(error),
+        Stop::Limit(code) => limit_text(*code).to_vec(),
+    }
+}
+
+fn stop_failure(stop: &Stop) -> u8 {
+    match stop {
+        Stop::Input(error) => fail(error),
+        Stop::Limit(code) => limit_failure(*code),
+    }
+}
+
+fn fail(error: &io::Error) -> u8 {
+    let mut message: Vec<u8> = Vec::new();
+    message.extend_from_slice(b"error: ");
+    message.extend_from_slice(&error_message(error));
+    message.push(b'\n');
+    let _ = write_bytes(2, &message);
+    EXIT_FAILURE
+}
+
+// ---- Bytes on their way out
+
+fn write_bytes(fd: u32, bytes: &[u8]) -> io::Result<()> {
+    io::write_all(fd, bytes)
+}
+
+fn error_message(error: &io::Error) -> Vec<u8> {
+    format!("{}", error).into_bytes()
+}
+
+/// The bytes as text, with the replacement character where they are not UTF-8, which is how the
+/// oracle shows a path.
+fn lossy(bytes: &[u8]) -> Vec<u8> {
+    String::from_utf8_lossy(bytes).into_owned().into_bytes()
+}

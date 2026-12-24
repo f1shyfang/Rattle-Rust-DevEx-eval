@@ -1,0 +1,712 @@
+#![dialect(Rust)]
+
+//! Linux file primitives: one wrapper for each call that an archive layer needs.
+//!
+//! Each call names a file inside a directory that is already open, so no step of a name can move
+//! under the walk, and `O_NOFOLLOW` refuses a link in place of the last one. A new file is made
+//! with `O_CREAT | O_EXCL`, so it is made once and never truncates a file that is there, and a
+//! rename carries `RENAME_NOREPLACE`, so it lands whole under a free name or is refused. An input
+//! is opened with `O_NONBLOCK` as well, so a pipe or a device that would wait for a writer is
+//! refused by its own kind rather than blocking the open.
+//!
+//! [`Terminated`] is a name as Linux takes it: a [`CString`]'s bytes and the one zero at their end.
+//! [`Terminated::as_linux`] answers the slice that `os::linux` takes, with `is_string` -- the fact
+//! that each of those calls states it needs -- from the bridge in `specs/Files/Strings.antt`.
+//!
+//! A descriptor that a call answers is adopted once, in `adopt`: Linux made it for that call alone,
+//! and the [`File`] that holds it closes it. Every later use of that file goes through the `File`:
+//! `Read`, `Write`, `metadata`, and [`descriptor_of`] for a call that takes it as a parent.
+//!
+//! [`smoke`] is what `tests` runs: against an open parent it is given, it checks these calls on one
+//! directory that it makes itself and on the inert fixture beside it, and removes only what it made.
+
+use std::ffi::CString;
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::linux;
+use std::vec::Vec;
+
+// What `os::linux` asks of a name, which `Terminated::as_linux` gives its callers.
+ghost { from Rattle.std.specs.System.Linux use is_string };
+
+// ---------------------------------------------------------------------------------------------
+// The numbers that the calls take
+// ---------------------------------------------------------------------------------------------
+
+/// `AT_FDCWD`: the working directory, for a call whose parent is not open.
+pub const AT_FDCWD: u32 = 0xffff_ff9c;
+
+/// The most that Linux reads of one name, counting the zero at its end.
+pub const MAX_BYTES: usize = 4096;
+
+/// The bytes that `fstat` fills.
+pub const STATUS_BYTES: usize = 144;
+
+/// The mode of a file that this layer makes, before `umask` takes any of it.
+pub const FILE_MODE: u32 = 0o600;
+
+/// The mode of a directory that this layer makes, before `umask` takes any of it.
+pub const DIRECTORY_MODE: u32 = 0o700;
+
+/// `O_NOCTTY | O_CLOEXEC`: what every call here passes, and no access mode, which is `O_RDONLY`.
+const READING: u32 = 0o400 + 0o2000000;
+
+/// `O_DIRECTORY | O_NOFOLLOW`: it names a directory, and no symbolic link stands for it.
+const OPENING_DIRECTORY: u32 = READING + 0o200000 + 0o400000;
+
+/// `O_NOFOLLOW | O_NONBLOCK`: it names a file that is there, and no symbolic link stands for it.
+///
+/// `O_NONBLOCK` is what keeps a refusal a refusal: a pipe with no writer, or a device that would
+/// wait for one, is opened at once and then refused by the descriptor's own kind, rather than
+/// blocking this program before it can look. It changes nothing for an ordinary file, whose reads
+/// are the same with it or without it.
+const OPENING_FILE: u32 = READING + 0o400000 + 0o4000;
+
+/// `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW`: a file that is not there yet, and made now.
+const CREATING: u32 = READING + 0o1 + 0o100 + 0o200 + 0o400000;
+
+/// `renameat2`'s `RENAME_NOREPLACE`: refuse, rather than replace, a name that is there.
+pub const RENAME_NOREPLACE: u32 = 1;
+
+/// `unlinkat`'s `AT_REMOVEDIR`: the name is a directory, which has to be empty.
+const AT_REMOVEDIR: u32 = 0x200;
+
+/// `ENOENT`: nothing has that name.
+pub const ENOENT: i32 = 2;
+
+/// `EBADF`: no file has that number.
+pub const EBADF: i32 = 9;
+
+/// `EEXIST`: something has that name already.
+pub const EEXIST: i32 = 17;
+
+/// `ELOOP`: a symbolic link stands in the way.
+pub const ELOOP: i32 = 40;
+
+/// `EINVAL`: the call's arguments do not fit what it takes.
+pub const EINVAL: i32 = 22;
+
+/// `AT_SYMLINK_NOFOLLOW`: read the link itself, not what it names.
+pub const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
+
+/// Where Linux's `struct stat` keeps `st_mode`, and how long it is: the first four bytes.
+pub const MODE_AT: usize = 24;
+
+/// Where it keeps `st_size`, and how long it is: eight bytes, little-endian.
+pub const SIZE_AT: usize = 48;
+
+/// The bits of `st_mode` that name a file's kind.
+pub const KIND_MASK: u32 = 0o170000;
+
+/// A regular file.
+pub const KIND_REGULAR: u32 = 0o100000;
+
+/// A directory.
+pub const KIND_DIRECTORY: u32 = 0o040000;
+
+/// A symbolic link.
+pub const KIND_LINK: u32 = 0o120000;
+
+/// The largest descriptor that a `File` holds: `RawFd` is an `i32`, so Linux's answer has to fit it.
+const MAX_DESCRIPTOR: isize = 0x7fff_ffff;
+
+// ---------------------------------------------------------------------------------------------
+// A name, as Linux takes it
+// ---------------------------------------------------------------------------------------------
+
+/// A name as Linux takes it: its bytes, and the zero that ends them.
+///
+/// The bytes are a [`CString`], so the zero at the end is the only one, which is what `os::linux`
+/// asks of every name it is given.
+#[derive(Drop)]
+pub struct Terminated {
+    bytes: CString,
+}
+
+impl Terminated {
+    /// A name from bytes that have no zero in them, which Linux would read as the name before it.
+    ///
+    /// A zero answers `None` here, rather than a name that fits another file than the caller's.
+    pub fn new(name: &[u8]) -> Option<Terminated> {
+        match CString::new(name.to_vec()) {
+            Ok(bytes) => Some(Terminated { bytes }),
+            Err(_) => None,
+        }
+    }
+
+    /// The name, as `os::linux` takes it, or `None` when Linux would read only its start.
+    ///
+    /// A name of [`MAX_BYTES`] bytes with its zero is the longest that Linux takes, and this is the
+    /// one place that says so. The contract carries `is_string`, which every call there needs.
+    pub fn as_linux(&self) -> Option<&[u8]>
+        ensures { elim result [ Some it ↦ is_string it.now ≡ true | None ↦ ⊤ ] }
+    {
+        if self.bytes.as_bytes().len() >= MAX_BYTES {
+            return None;
+        }
+        Some(self.bytes.as_bytes_with_nul())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The answers that the calls give
+// ---------------------------------------------------------------------------------------------
+
+/// The refusal that a failed call answered with.
+///
+/// A refused call answers minus its error's number, which is below 4096, so the mask keeps the cast
+/// below exact whatever the number was.
+fn error_of(answer: isize) -> io::Error {
+    io::Error::from_raw_os_error(((-answer) & 0xfff) as i32)
+}
+
+/// The answer to a call that gives nothing back.
+fn to_unit(answer: isize) -> io::Result<()> {
+    if answer < 0 { Err(error_of(answer)) } else { Ok(()) }
+}
+
+/// The count that a call answered, which is not negative.
+fn to_count(answer: isize) -> io::Result<usize> {
+    if answer < 0 {
+        return Err(error_of(answer));
+    }
+    // A count is below 2^31, and a descriptor is one, so the mask keeps this cast exact.
+    Ok((answer & MAX_DESCRIPTOR) as usize)
+}
+
+/// Takes over the descriptor that a call answered with: the one place in this crate that does.
+///
+/// # Safety
+///
+/// The invariant that the `unsafe` block keeps is this module's: the number is a fresh descriptor
+/// that the kernel made for this call alone, and nothing else in the program holds it, copies it or
+/// closes it. So the `File` may close it when it is dropped, and every later call on that open file
+/// goes through the `File`.
+#[unconfined]
+fn adopt(answer: isize) -> io::Result<File> {
+    if answer < 0 {
+        return Err(error_of(answer));
+    }
+    if answer > MAX_DESCRIPTOR {
+        // Linux gives a descriptor as an `int`, so a larger number is not one that this program
+        // could hold: it is a mismade call rather than a file, and there is nothing to close.
+        return Err(io::Error::from_raw_os_error(EBADF));
+    }
+    let descriptor = (answer & MAX_DESCRIPTOR) as i32;
+    Ok(unsafe { File::from_raw_fd(descriptor) })
+}
+
+/// The number of an open file, for a call that takes a parent.
+///
+/// A `File` keeps its number unsigned, so this is the number that `adopt` adopted.
+pub fn descriptor_of(file: &File) -> u32 {
+    file.as_raw_fd() as u32
+}
+
+/// Whether the call was refused with this number.
+pub fn refused_with(error: &io::Error, number: i32) -> bool {
+    match error.raw_os_error() {
+        Some(code) => code == number,
+        None => false,
+    }
+}
+
+/// What `struct stat` says of a file: its kind, and its length.
+#[derive(Clone, Copy)]
+pub struct Status {
+    /// The `S_IFMT` bits of `st_mode`: [`KIND_REGULAR`], [`KIND_DIRECTORY`], [`KIND_LINK`] and so on.
+    pub kind: u32,
+    /// `st_size`.
+    pub size: usize,
+}
+
+/// Reads the kind and the length out of the `struct stat` bytes.
+fn status_of_bytes(bytes: &[u8]) -> Status {
+    let mut mode: u32 = 0;
+    let mut at = 0;
+    while at < 4 {
+        mode += (bytes[MODE_AT + at] as u32) << (8 * at as u32);
+        at += 1;
+    }
+    let mut size: usize = 0;
+    let mut index = 8;
+    while index > 0 {
+        index -= 1;
+        size = (size << 8) + bytes[SIZE_AT + index] as usize;
+    }
+    Status {
+        kind: mode & KIND_MASK,
+        size,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The calls
+// ---------------------------------------------------------------------------------------------
+
+/// Opens the directory that `string` names inside the open directory `parent`, and keeps it open.
+///
+/// The name is one step: `parent` is where the walk starts, which is why no later step of a path
+/// can move under it. `O_DIRECTORY` refuses anything but a directory, and `O_NOFOLLOW` refuses a
+/// symbolic link in its place.
+#[unconfined]
+pub fn open_dir(parent: u32, string: &[u8]) -> io::Result<File>
+    requires { is_string string.now ≡ true }
+{
+    adopt(linux::openat(parent, string, OPENING_DIRECTORY, 0))
+}
+
+/// Opens the file that `string` names inside the open directory `parent`, for reading.
+///
+/// Like [`open_dir`], and `O_NOFOLLOW` refuses a symbolic link in the file's place. The open is
+/// non-blocking, so a pipe or a device answers at once and the caller refuses it by its kind.
+#[unconfined]
+pub fn open_file(parent: u32, string: &[u8]) -> io::Result<File>
+    requires { is_string string.now ≡ true }
+{
+    adopt(linux::openat(parent, string, OPENING_FILE, 0))
+}
+
+/// Makes a file with mode 0600 that is not there yet, and keeps its descriptor.
+///
+/// `O_EXCL` is what makes it a new file: a name that is there is `EEXIST` rather than the file that
+/// is there, opened and truncated.
+#[unconfined]
+pub fn create_file(parent: u32, string: &[u8]) -> io::Result<File>
+    requires { is_string string.now ≡ true }
+{
+    adopt(linux::openat(parent, string, CREATING, FILE_MODE))
+}
+
+/// Makes a symbolic link named `string` inside the open directory `parent`, to `target`.
+///
+/// `target` is a name as Linux takes it: a relative one is a name in the link's own directory.
+#[unconfined]
+pub fn make_link(parent: u32, target: &[u8], string: &[u8]) -> io::Result<()>
+    requires { is_string target.now ≡ true }
+    requires { is_string string.now ≡ true }
+{
+    to_unit(linux::symlinkat(target, parent, string))
+}
+
+/// Makes a directory with mode 0700 that `string` names inside the open directory `parent`.
+#[unconfined]
+pub fn make_dir(parent: u32, string: &[u8]) -> io::Result<()>
+    requires { is_string string.now ≡ true }
+{
+    to_unit(linux::mkdirat(parent, string, DIRECTORY_MODE))
+}
+
+/// Renames an entry of the open directory `parent` from `from` to `to`, and replaces nothing.
+///
+/// `RENAME_NOREPLACE` makes this one step: the entry lands under `to` with everything it has, or
+/// the call is refused because `to` is there, and nothing of either name changes.
+#[unconfined]
+pub fn rename_no_replace(parent: u32, from: &[u8], to: &[u8]) -> io::Result<()>
+    requires { is_string from.now ≡ true }
+    requires { is_string to.now ≡ true }
+{
+    to_unit(linux::renameat2(parent, from, parent, to, RENAME_NOREPLACE))
+}
+
+/// Removes the file that `string` names inside the open directory `parent`.
+#[unconfined]
+pub fn remove_file(parent: u32, string: &[u8]) -> io::Result<()>
+    requires { is_string string.now ≡ true }
+{
+    to_unit(linux::unlinkat(parent, string, 0))
+}
+
+// ---------------------------------------------------------------------------------------------
+// The same calls, from a caller's own bytes
+// ---------------------------------------------------------------------------------------------
+//
+// A name that a caller made is bytes, not a `Terminated`: these wrappers are the one place that
+// turns one into the other, so every caller names a file the same way and none of them has to keep
+// a `CString` alive while it does.
+
+/// Opens the directory named `name` inside the open directory `parent`.
+#[unconfined]
+pub fn open_dir_named(parent: u32, name: &[u8]) -> io::Result<File> {
+    let Some(terminated) = Terminated::new(name) else {
+        return Err(io::Error::from_raw_os_error(EINVAL));
+    };
+    match terminated.as_linux() {
+        Some(string) => open_dir(parent, string),
+        None => Err(io::Error::from_raw_os_error(EINVAL)),
+    }
+}
+
+/// Opens the file named `name` inside the open directory `parent`, for reading.
+#[unconfined]
+pub fn open_file_named(parent: u32, name: &[u8]) -> io::Result<File> {
+    let Some(terminated) = Terminated::new(name) else {
+        return Err(io::Error::from_raw_os_error(EINVAL));
+    };
+    match terminated.as_linux() {
+        Some(string) => open_file(parent, string),
+        None => Err(io::Error::from_raw_os_error(EINVAL)),
+    }
+}
+
+/// Makes the new file named `name` inside the open directory `parent`.
+#[unconfined]
+pub fn create_file_named(parent: u32, name: &[u8]) -> io::Result<File> {
+    let Some(terminated) = Terminated::new(name) else {
+        return Err(io::Error::from_raw_os_error(EINVAL));
+    };
+    match terminated.as_linux() {
+        Some(string) => create_file(parent, string),
+        None => Err(io::Error::from_raw_os_error(EINVAL)),
+    }
+}
+
+/// Makes the new directory named `name` inside the open directory `parent`.
+#[unconfined]
+pub fn make_dir_named(parent: u32, name: &[u8]) -> io::Result<()> {
+    let Some(terminated) = Terminated::new(name) else {
+        return Err(io::Error::from_raw_os_error(EINVAL));
+    };
+    match terminated.as_linux() {
+        Some(string) => make_dir(parent, string),
+        None => Err(io::Error::from_raw_os_error(EINVAL)),
+    }
+}
+
+/// What Linux says of `name` inside the open directory `parent`, without following a link.
+#[unconfined]
+pub fn status_at_named(parent: u32, name: &[u8]) -> io::Result<Status> {
+    let Some(terminated) = Terminated::new(name) else {
+        return Err(io::Error::from_raw_os_error(EINVAL));
+    };
+    match terminated.as_linux() {
+        Some(string) => status_at(parent, string),
+        None => Err(io::Error::from_raw_os_error(EINVAL)),
+    }
+}
+
+/// Makes the symbolic link named `name` inside the open directory `parent`, to `target`.
+#[unconfined]
+pub fn make_link_named(parent: u32, target: &[u8], name: &[u8]) -> io::Result<()> {
+    let Some(link) = Terminated::new(target) else {
+        return Err(io::Error::from_raw_os_error(EINVAL));
+    };
+    let Some(terminated) = Terminated::new(name) else {
+        return Err(io::Error::from_raw_os_error(EINVAL));
+    };
+    match (link.as_linux(), terminated.as_linux()) {
+        (Some(left), Some(right)) => make_link(parent, left, right),
+        _ => Err(io::Error::from_raw_os_error(EINVAL)),
+    }
+}
+
+/// Renames `from` to `to` inside the open directory `parent`, and replaces nothing.
+#[unconfined]
+pub fn rename_no_replace_named(parent: u32, from: &[u8], to: &[u8]) -> io::Result<()> {
+    let Some(first) = Terminated::new(from) else {
+        return Err(io::Error::from_raw_os_error(EINVAL));
+    };
+    let Some(second) = Terminated::new(to) else {
+        return Err(io::Error::from_raw_os_error(EINVAL));
+    };
+    match (first.as_linux(), second.as_linux()) {
+        (Some(left), Some(right)) => rename_no_replace(parent, left, right),
+        _ => Err(io::Error::from_raw_os_error(EINVAL)),
+    }
+}
+
+/// Removes the file named `name` inside the open directory `parent`.
+///
+/// `name` is the caller's bytes, so this is what a clean up has: the name it made, as it made it.
+#[unconfined]
+pub fn remove_file_name(parent: u32, name: &[u8]) -> io::Result<()> {
+    let Some(terminated) = Terminated::new(name) else {
+        return Err(io::Error::from_raw_os_error(EINVAL));
+    };
+    match terminated.as_linux() {
+        Some(string) => remove_file(parent, string),
+        None => Err(io::Error::from_raw_os_error(EINVAL)),
+    }
+}
+
+/// Removes the empty directory named `name` inside the open directory `parent`.
+#[unconfined]
+pub fn remove_dir_name(parent: u32, name: &[u8]) -> io::Result<()> {
+    let Some(terminated) = Terminated::new(name) else {
+        return Err(io::Error::from_raw_os_error(EINVAL));
+    };
+    match terminated.as_linux() {
+        Some(string) => remove_dir(parent, string),
+        None => Err(io::Error::from_raw_os_error(EINVAL)),
+    }
+}
+
+/// Removes the empty directory that `string` names inside the open directory `parent`.
+#[unconfined]
+pub fn remove_dir(parent: u32, string: &[u8]) -> io::Result<()>
+    requires { is_string string.now ≡ true }
+{
+    to_unit(linux::unlinkat(parent, string, AT_REMOVEDIR))
+}
+
+/// What Linux says of `string` inside the open directory `parent`, without following a link.
+///
+/// This is how a walk learns what a name is before it opens one: a pipe would block an ordinary
+/// open, and a device could answer with anything, so the kind comes from `fstatat` first and the
+/// open that follows checks it again.
+#[unconfined]
+pub fn status_at(parent: u32, string: &[u8]) -> io::Result<Status>
+    requires { is_string string.now ≡ true }
+{
+    let mut bytes = [0u8; STATUS_BYTES];
+    to_unit(linux::newfstatat(parent, string, &mut bytes, AT_SYMLINK_NOFOLLOW))?;
+    Ok(status_of_bytes(&bytes))
+}
+
+/// What Linux says of the open file `descriptor`.
+#[unconfined]
+pub fn status_of_file(descriptor: u32) -> io::Result<Status> {
+    let mut bytes = [0u8; STATUS_BYTES];
+    status_of(descriptor, &mut bytes)?;
+    Ok(status_of_bytes(&bytes))
+}
+
+/// What Linux says of the open file `descriptor`, in the [`STATUS_BYTES`] bytes of `status`.
+///
+/// The bytes are Linux's own `struct stat`, which the caller reads at its own offsets; this layer
+/// keeps no layout of its own. A `File`'s `metadata` is the same answer, parsed.
+#[unconfined]
+pub fn status_of(descriptor: u32, status: &mut [u8]) -> io::Result<()>
+    requires { length status.old ≡ 144 }
+{
+    to_unit(linux::fstat(descriptor, status))
+}
+
+/// The entries that the open directory `descriptor` holds, as Linux writes them into `buffer`.
+///
+/// The answer is how many bytes Linux wrote there, not how many entries: one entry can be more than
+/// one record, and the records are Linux's own.
+#[unconfined]
+pub fn entries(descriptor: u32, buffer: &mut [u8]) -> io::Result<usize>
+    requires { 0 < length buffer.old }
+    requires { length buffer.old < 2 ^ 32 }
+{
+    let count = buffer.len() as u32;
+    to_count(linux::getdents64(descriptor, buffer, count))
+}
+
+// ---------------------------------------------------------------------------------------------
+// The smoke check
+// ---------------------------------------------------------------------------------------------
+
+/// The directory that the check makes inside the open parent, and removes before it answers.
+pub const FIXTURE: &[u8] = b"ouch-files-smoke";
+
+/// The names that the check makes inside its own fixture.
+pub const FIRST: &[u8] = b"first";
+pub const SECOND: &[u8] = b"second";
+pub const THIRD: &[u8] = b"third";
+
+/// The inert file beside the fixture, which the caller made and the check only reads.
+pub const INERT: &[u8] = b"inert";
+
+/// What the caller wrote into the inert file, and the check reads back.
+pub const INERT_BYTES: &[u8] = b"inert";
+
+/// The inert symbolic link beside the fixture: [`INERT`]'s name, in the link's own directory.
+pub const LINK: &[u8] = b"link";
+
+/// What the check writes into the first file, and reads back from the third name.
+pub const TEXT: &[u8] = b"ouch";
+
+/// The bytes of the buffer that the check reads into: longer than either payload it compares.
+const READ_BYTES: usize = 8;
+
+/// Whether `found` holds `expected` at its start.
+fn same(found: &[u8], expected: &[u8]) -> bool {
+    if found.len() < expected.len() {
+        return false;
+    }
+    let mut at = 0;
+    while at < expected.len() {
+        if found[at] != expected[at] {
+            return false;
+        }
+        at += 1;
+    }
+    true
+}
+
+/// Whether the file that `string` names inside `parent` holds exactly `expected`.
+#[unconfined]
+pub fn holds_exactly(parent: u32, string: &[u8], expected: &[u8]) -> bool
+    requires { is_string string.now ≡ true }
+{
+    let mut file = match open_file(parent, string) {
+        Ok(it) => it,
+        Err(_) => return false,
+    };
+    let mut buffer = [0u8; READ_BYTES];
+    match file.read(&mut buffer) {
+        Ok(count) => count == expected.len() && same(&buffer, expected),
+        Err(_) => return false,
+    }
+}
+
+/// Checks the wrappers against the open parent `parent`, and answers 0 when every step held.
+///
+/// `parent` is an isolated directory that the caller controls, holding two inert names that the
+/// caller made and this check never changes: [`INERT`], a file of exactly [`INERT_BYTES`] bytes,
+/// and [`LINK`], a symbolic link to it. The check makes one directory of its own, [`FIXTURE`],
+/// and removes that and nothing else; a name of the caller's is only ever opened or refused.
+///
+/// Otherwise it answers the step that did not hold, so that a failure says where it was:
+///
+/// 1. a name here has a zero in it or is too long, so the check cannot run;
+/// 2. a new file was made under the inert name, so making a file is not exclusive;
+/// 3. that call was refused with something other than `EEXIST`;
+/// 4. the inert file's bytes are not what the caller wrote;
+/// 5. the link's name was opened, so a call here follows a symbolic link;
+/// 6. that call was refused with something other than `ELOOP`;
+/// 7. the fixture directory could not be made: something already has that name, and it is not
+///    this check's, so the check answers without removing anything;
+/// 8. the fixture directory could not be opened;
+/// 9. a new file could not be made inside the fixture;
+/// 10. writing to it failed;
+/// 11. its size is not what was written;
+/// 12. a second exclusive open of that name was allowed, so it is not exclusive;
+/// 13. that second open was refused with something other than `EEXIST`;
+/// 14. a second file could not be made;
+/// 15. a rename that would replace the name that is there was allowed;
+/// 16. that rename was refused with something other than `EEXIST`;
+/// 17. a rename to a free name was refused;
+/// 18. the renamed file does not hold exactly what was written;
+/// 19. the name that was renamed away is refused with something other than `ENOENT`;
+/// 20. the fixture is still there, so the clean up did not finish.
+///
+/// The clean up removes the names through the fixture's own descriptor and the fixture through
+/// `parent`'s, and it runs only after this check made the fixture itself.
+#[unconfined]
+pub fn smoke(parent: u32) -> u8 {
+    let Some(fixture) = Terminated::new(FIXTURE) else { return 1; };
+    let Some(fixture_name) = fixture.as_linux() else { return 1; };
+    let Some(inert) = Terminated::new(INERT) else { return 1; };
+    let Some(inert_name) = inert.as_linux() else { return 1; };
+    let Some(link) = Terminated::new(LINK) else { return 1; };
+    let Some(link_name) = link.as_linux() else { return 1; };
+
+    // Making a file is exclusive: the inert name is there, and stays exactly as it was.
+    match create_file(parent, inert_name) {
+        Ok(_) => return 2,
+        Err(error) if refused_with(&error, EEXIST) => {},
+        Err(_) => return 3,
+    }
+    if !holds_exactly(parent, inert_name, INERT_BYTES) {
+        return 4;
+    }
+
+    // Opening a file follows no symbolic link.
+    match open_file(parent, link_name) {
+        Ok(_) => return 5,
+        Err(error) if refused_with(&error, ELOOP) => {},
+        Err(_) => return 6,
+    }
+
+    // The fixture, made exclusively. A name that is there is not this check's to empty, so it
+    // answers here and removes nothing.
+    if make_dir(parent, fixture_name).is_err() {
+        return 7;
+    }
+    let fixture_dir = match open_dir(parent, fixture_name) {
+        Ok(it) => it,
+        Err(_) => return 8,
+    };
+    let inside = descriptor_of(&fixture_dir);
+
+    let step = fill(inside);
+    let emptied = empty(inside);
+    if !emptied || remove_dir(parent, fixture_name).is_err() {
+        return 20;
+    }
+    step
+}
+
+/// Every step inside the fixture descriptor `inside`, and 0 when they all held.
+#[unconfined]
+fn fill(inside: u32) -> u8 {
+    let Some(first) = Terminated::new(FIRST) else { return 1; };
+    let Some(first_name) = first.as_linux() else { return 1; };
+    let Some(second) = Terminated::new(SECOND) else { return 1; };
+    let Some(second_name) = second.as_linux() else { return 1; };
+    let Some(third) = Terminated::new(THIRD) else { return 1; };
+    let Some(third_name) = third.as_linux() else { return 1; };
+
+    // A new file, exclusively, and the bytes it holds.
+    let mut file = match create_file(inside, first_name) {
+        Ok(it) => it,
+        Err(_) => return 9,
+    };
+    if file.write_all(TEXT).is_err() {
+        return 10;
+    }
+    match file.metadata() {
+        Ok(status) if status.len() == TEXT.len() as u64 => {},
+        _ => return 11,
+    }
+
+    // The same name again: a new file is made once, so the second open is refused.
+    match create_file(inside, first_name) {
+        Ok(_) => return 12,
+        Err(error) if refused_with(&error, EEXIST) => {},
+        Err(_) => return 13,
+    }
+
+    // A second file, so that a rename has a name that is there to keep.
+    if create_file(inside, second_name).is_err() {
+        return 14;
+    }
+    match rename_no_replace(inside, first_name, second_name) {
+        Ok(()) => return 15,
+        Err(error) if refused_with(&error, EEXIST) => {},
+        Err(_) => return 16,
+    }
+
+    // A rename to a free name lands whole, with what the file held.
+    if rename_no_replace(inside, first_name, third_name).is_err() {
+        return 17;
+    }
+    if !holds_exactly(inside, third_name, TEXT) {
+        return 18;
+    }
+
+    // The name that was renamed away names nothing now.
+    match open_file(inside, first_name) {
+        Ok(_) => return 19,
+        Err(error) if refused_with(&error, ENOENT) => {},
+        Err(_) => return 19,
+    }
+    0
+}
+
+/// Removes the names that the check made inside the fixture descriptor `inside`.
+///
+/// A name that moved is not there, and a name that this check made is its own to remove, so a name
+/// that is not there is no failure. The fixture's own name goes through its parent, afterwards.
+#[unconfined]
+fn empty(inside: u32) -> bool {
+    remove_made(inside, FIRST)
+        && remove_made(inside, SECOND)
+        && remove_made(inside, THIRD)
+}
+
+/// Removes the file named `bytes` inside the open directory `parent`, if it is there.
+#[unconfined]
+fn remove_made(parent: u32, bytes: &[u8]) -> bool {
+    let Some(name) = Terminated::new(bytes) else { return false; };
+    let Some(string) = name.as_linux() else { return false; };
+    match remove_file(parent, string) {
+        Ok(()) => true,
+        Err(error) => refused_with(&error, ENOENT),
+    }
+}
